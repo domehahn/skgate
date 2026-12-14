@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/semver"
 )
 
@@ -35,6 +36,10 @@ type AssurancePolicy struct {
 type SignaturePolicy struct {
 	Required          bool     `json:"required"`
 	TrustedIdentities []string `json:"trusted_identities"`
+	// TrustedKeys are the reviewed DSSE verification keys (id, algorithm, PEM). DSSE evidence is verified only against these.
+	TrustedKeys []attestation.TrustedKey `json:"trusted_keys,omitempty"`
+	// Threshold is the number of distinct trusted keys that must sign (default 1).
+	Threshold int `json:"threshold,omitempty"`
 }
 
 type CapabilityPolicy struct {
@@ -100,8 +105,21 @@ func (p Policy) Validate() error {
 	if !slices.Contains(validRisk, strings.ToLower(p.Risk.Maximum)) {
 		return fmt.Errorf("risk.maximum must be low, medium, high, or critical")
 	}
-	if p.Signatures.Required && len(p.Signatures.TrustedIdentities) == 0 {
-		return fmt.Errorf("trusted_identities required when signatures.required=true")
+	if p.Signatures.Required && len(p.Signatures.TrustedIdentities) == 0 && len(p.Signatures.TrustedKeys) == 0 {
+		return fmt.Errorf("trusted_identities or trusted_keys required when signatures.required=true")
+	}
+	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
+		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
+	}
+	seen := map[string]bool{}
+	for _, k := range p.Signatures.TrustedKeys {
+		if k.ID == "" || seen[k.ID] {
+			return fmt.Errorf("signatures.trusted_keys: key ids must be non-empty and unique")
+		}
+		seen[k.ID] = true
+		if k.Algorithm != attestation.AlgEd25519 && k.Algorithm != attestation.AlgECDSAP256 {
+			return fmt.Errorf("signatures.trusted_keys[%s]: unsupported algorithm %q", k.ID, k.Algorithm)
+		}
 	}
 	if p.Runtime.TimeoutSeconds <= 0 {
 		return fmt.Errorf("runtime.timeout_seconds must be > 0")
