@@ -48,3 +48,13 @@ longer interpreted as a PEM key.
 
 `internal/crypto/attestation/testdata/`: the PAE example of the protocol document, an envelope created by go-securesystemslib (independent reference
 implementation) and a real provenance produced by the pinned skil with its public key.
+
+## Sigstore bundles and GitHub attestations (fail closed)
+
+* A Sigstore bundle that carries its own `publicKeyPem` is accepted only if that key is one of the operator's **pinned** trusted public keys
+  (`TrustRoots.TrustedPublicKeys`). A key delivered inside the evidence proves nothing.
+* A certificate-based bundle needs configured Fulcio roots **and** non-empty `signatures.trusted_identities`; without either it is rejected.
+  Signature and digest are canonical base64 / 64 hex digits (no hex or raw-text fallback).
+* The transparency log (Rekor) is **not** verified by this version; a policy that needs it must not rely on Sigstore bundles yet.
+* A GitHub attestation is provenance only with a certificate that chains to the configured GitHub attestation roots (code-signing usage), a digest equal to the
+  artifact's, and a builder id listed in `provenance.trusted_builders`. A bare JSON claim is never accepted.

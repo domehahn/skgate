@@ -49,6 +49,8 @@ type CapabilityPolicy struct {
 
 type ProvenancePolicy struct {
 	Required bool `json:"required"`
+	// TrustedBuilders pins the builder ids a GitHub attestation may name; without it GitHub attestations are never accepted.
+	TrustedBuilders []string `json:"trusted_builders,omitempty"`
 }
 type RiskPolicy struct {
 	Maximum string `json:"maximum"`

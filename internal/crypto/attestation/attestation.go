@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -269,6 +270,22 @@ func StatementSubjectDigest(payload []byte, artifactDigest string) error {
 }
 
 // VerifySigstore verifies a Sigstore bundle signature over the given artifact digest against a public key or certificate.
+func (v *Verifier) pinned(pub crypto.PublicKey) bool {
+	if v.TrustRoots == nil {
+		return false
+	}
+	want, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return false
+	}
+	for _, k := range v.TrustRoots.TrustedPublicKeys {
+		if got, err := x509.MarshalPKIXPublicKey(k); err == nil && string(got) == string(want) {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *Verifier) VerifySigstore(bundle SigstoreBundle, artifactDigest string, trustedIdentities []string) error {
 	var pubKey crypto.PublicKey
 	var err error
@@ -283,14 +300,18 @@ func (v *Verifier) VerifySigstore(bundle SigstoreBundle, artifactDigest string, 
 		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
 			return errors.New("certificate is expired or not yet valid")
 		}
-		if v.TrustRoots != nil && v.TrustRoots.FulcioRoots != nil {
-			opts := x509.VerifyOptions{
-				Roots:     v.TrustRoots.FulcioRoots,
-				KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-			}
-			if _, verifyErr := cert.Verify(opts); verifyErr != nil {
-				return fmt.Errorf("certificate failed trust root chain verification: %w", verifyErr)
-			}
+		if v.TrustRoots == nil || v.TrustRoots.FulcioRoots == nil {
+			return errors.New("no Fulcio trust root configured: a certificate cannot be verified")
+		}
+		if len(trustedIdentities) == 0 {
+			return errors.New("a certificate-based bundle needs pinned trusted_identities")
+		}
+		opts := x509.VerifyOptions{
+			Roots:     v.TrustRoots.FulcioRoots,
+			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		}
+		if _, verifyErr := cert.Verify(opts); verifyErr != nil {
+			return fmt.Errorf("certificate failed trust root chain verification: %w", verifyErr)
 		}
 		pubKey = cert.PublicKey
 		if len(cert.EmailAddresses) > 0 {
@@ -312,22 +333,21 @@ func (v *Verifier) VerifySigstore(bundle SigstoreBundle, artifactDigest string, 
 		if err != nil {
 			return fmt.Errorf("parse sigstore public key: %w", err)
 		}
+		// A key that arrives inside the evidence proves nothing: it must be one the operator pinned.
+		if !v.pinned(pubKey) {
+			return errors.New("the bundle's public key is not a pinned trusted key")
+		}
 	} else {
 		return errors.New("sigstore bundle missing verification material")
 	}
 
-	sigBytes, err := base64.StdEncoding.DecodeString(bundle.MessageSignature.Signature)
+	sigBytes, err := decodeBase64(bundle.MessageSignature.Signature)
 	if err != nil {
-		sigBytes, err = hex.DecodeString(bundle.MessageSignature.Signature)
-		if err != nil {
-			sigBytes = []byte(bundle.MessageSignature.Signature)
-		}
+		return errors.New("sigstore signature is not canonical base64")
 	}
-
-	digestRaw := strings.TrimPrefix(artifactDigest, "sha256:")
-	digestBytes, err := hex.DecodeString(digestRaw)
-	if err != nil {
-		digestBytes = []byte(artifactDigest)
+	digestBytes, err := hex.DecodeString(strings.TrimPrefix(artifactDigest, "sha256:"))
+	if err != nil || len(digestBytes) != sha256.Size {
+		return errors.New("artifact digest is not a sha256 digest")
 	}
 
 	if err := verifySignature(pubKey, digestBytes, sigBytes); err != nil {
@@ -383,32 +403,32 @@ func pathMatch(pattern, name string) (bool, error) {
 	return pattern == name, nil
 }
 
-// VerifyGitHubAttestation verifies in-toto GitHub provenance assertions.
-func (v *Verifier) VerifyGitHubAttestation(att GitHubAttestation, expectedDigest string) error {
-	if att.SubjectDigest != expectedDigest {
+// VerifyGitHubAttestation verifies in-toto GitHub provenance assertions. Fail closed: the statement must carry a certificate that chains to the
+// configured GitHub attestation roots, name this very artifact digest, and come from a builder the policy pinned. Caller-supplied JSON alone is not provenance.
+func (v *Verifier) VerifyGitHubAttestation(att GitHubAttestation, expectedDigest string, trustedBuilders []string) error {
+	norm := func(d string) string { return strings.ToLower(strings.TrimPrefix(d, "sha256:")) }
+	if len(norm(att.SubjectDigest)) != 64 || norm(att.SubjectDigest) != norm(expectedDigest) {
 		return fmt.Errorf("attestation subject digest %s does not match expected %s", att.SubjectDigest, expectedDigest)
 	}
-	if att.Builder.ID == "" && att.Repository == "" {
-		return errors.New("attestation missing builder id and repository")
+	if len(trustedBuilders) == 0 || !slices.Contains(trustedBuilders, att.Builder.ID) {
+		return fmt.Errorf("attestation builder %q is not a pinned trusted builder", att.Builder.ID)
 	}
-	if att.Certificate != "" {
-		block, _ := pem.Decode([]byte(att.Certificate))
-		if block == nil {
-			return errors.New("invalid github attestation certificate PEM")
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return fmt.Errorf("parse github attestation certificate: %w", err)
-		}
-		opts := x509.VerifyOptions{
-			CurrentTime: time.Now(),
-		}
-		if v.TrustRoots != nil && v.TrustRoots.GitHubAttestationRoots != nil {
-			opts.Roots = v.TrustRoots.GitHubAttestationRoots
-		}
-		if _, err := cert.Verify(opts); err != nil {
-			return fmt.Errorf("github attestation certificate chain verification failed: %w", err)
-		}
+	if att.Certificate == "" {
+		return errors.New("attestation carries no certificate")
+	}
+	if v.TrustRoots == nil || v.TrustRoots.GitHubAttestationRoots == nil {
+		return errors.New("no GitHub attestation trust root configured")
+	}
+	block, _ := pem.Decode([]byte(att.Certificate))
+	if block == nil {
+		return errors.New("invalid github attestation certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("parse github attestation certificate: %w", err)
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{CurrentTime: time.Now(), Roots: v.TrustRoots.GitHubAttestationRoots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}}); err != nil {
+		return fmt.Errorf("github attestation certificate chain verification failed: %w", err)
 	}
 	return nil
 }
