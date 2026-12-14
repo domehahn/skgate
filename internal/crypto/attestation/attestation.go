@@ -1,6 +1,7 @@
 package attestation
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -88,6 +89,28 @@ type TrustedKey struct {
 	ID           string `json:"id"`
 	Algorithm    string `json:"algorithm"`
 	PublicKeyPEM string `json:"public_key_pem"`
+	// Key rotation: a key is only used inside [NotBefore, NotAfter] (RFC 3339, empty = unbounded). Both ends are checked against the verifier clock.
+	NotBefore string `json:"not_before,omitempty"`
+	NotAfter  string `json:"not_after,omitempty"`
+}
+
+func (k TrustedKey) activeAt(now time.Time) (bool, error) {
+	for _, b := range []struct {
+		v     string
+		after bool
+	}{{k.NotBefore, false}, {k.NotAfter, true}} {
+		if b.v == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, b.v)
+		if err != nil {
+			return false, fmt.Errorf("trusted key %q: invalid validity bound %q", k.ID, b.v)
+		}
+		if (b.after && now.After(t)) || (!b.after && now.Before(t)) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // DSSEResult is what a successful verification proves: this payload, of this type, was signed by this trusted key.
@@ -96,7 +119,11 @@ type DSSEResult struct {
 	Payload []byte
 }
 
-const maxDSSESignatures = 16
+const (
+	maxDSSESignatures = 16
+	maxDSSEPayload    = 1 << 20 // 1 MiB of base64 text is far more than any statement needs
+	maxTrustedKeys    = 64
+)
 
 // PAE is the DSSE pre-authentication encoding of https://github.com/secure-systems-lab/dsse/blob/master/protocol.md:
 // "DSSEv1" SP LEN(type) SP type SP LEN(body) SP body, lengths in bytes, decimal, no leading zeros.
@@ -105,11 +132,16 @@ func PAE(payloadType string, payload []byte) []byte {
 	return append([]byte(head), payload...)
 }
 
+// decodeBase64 accepts the two alphabets the DSSE spec allows, padded, canonical, without any whitespace (Go's decoder silently skips CR/LF
+// and ignores non-zero trailing bits unless told otherwise; both would give one signature several textual forms).
 func decodeBase64(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+	if strings.ContainsAny(s, "\r\n") {
+		return nil, errors.New("whitespace in base64")
+	}
+	if b, err := base64.StdEncoding.Strict().DecodeString(s); err == nil {
 		return b, nil
 	}
-	return base64.URLEncoding.DecodeString(s) // the DSSE spec allows both alphabets; nothing else (no hex, no raw text)
+	return base64.URLEncoding.Strict().DecodeString(s)
 }
 
 func parseTrustedKey(k TrustedKey) (crypto.PublicKey, error) {
@@ -146,47 +178,72 @@ func verifyPAE(alg string, pub crypto.PublicKey, pae, sig []byte) bool {
 
 // VerifyDSSE verifies a DSSE envelope strictly according to the protocol: the signature is checked over PAE(payloadType, payload) with
 // the scheme of a TRUSTED key; the payload type must be exactly the expected one. A signature whose keyid names another trusted key is not
-// tried against this one. The result carries the verified payload so the caller can bind it to the artifact.
-func (v *Verifier) VerifyDSSE(env DSSEEnvelope, trusted []TrustedKey, expectPayloadType string) (DSSEResult, error) {
+// tried against this one. At least `threshold` DISTINCT trusted keys (distinct key material, not distinct ids or repeated signatures) must verify.
+// Keys outside their validity window are not used. The result carries the verified payload so the caller can bind it to the artifact.
+func (v *Verifier) VerifyDSSE(env DSSEEnvelope, trusted []TrustedKey, expectPayloadType string, threshold int, now time.Time) (DSSEResult, error) {
 	if expectPayloadType == "" || env.PayloadType != expectPayloadType {
 		return DSSEResult{}, fmt.Errorf("dsse payloadType %q is not the expected %q", env.PayloadType, expectPayloadType)
+	}
+	if threshold < 1 {
+		threshold = 1
 	}
 	if len(env.Signatures) == 0 || len(env.Signatures) > maxDSSESignatures {
 		return DSSEResult{}, errors.New("dsse envelope must contain between 1 and 16 signatures")
 	}
-	if len(trusted) == 0 {
-		return DSSEResult{}, errors.New("no trusted dsse keys are configured")
+	if len(trusted) == 0 || len(trusted) > maxTrustedKeys {
+		return DSSEResult{}, errors.New("no trusted dsse keys are configured (or too many)")
+	}
+	if len(env.Payload) > maxDSSEPayload {
+		return DSSEResult{}, errors.New("dsse payload is too large")
 	}
 	payload, err := decodeBase64(env.Payload)
 	if err != nil {
-		return DSSEResult{}, errors.New("dsse payload is not base64")
+		return DSSEResult{}, errors.New("dsse payload is not canonical base64")
 	}
 	pae := PAE(env.PayloadType, payload)
 	keys := make([]crypto.PublicKey, len(trusted))
+	active := make([]bool, len(trusted))
 	for i, k := range trusted {
 		if keys[i], err = parseTrustedKey(k); err != nil {
 			return DSSEResult{}, err
 		}
+		if active[i], err = k.activeAt(now); err != nil {
+			return DSSEResult{}, err
+		}
 	}
+	verified := map[string]string{} // key material -> trusted key id
 	for _, se := range env.Signatures {
 		sig, err := decodeBase64(se.Sig)
 		if err != nil {
 			continue // an undecodable signature never verifies; there is no raw/hex fallback
 		}
 		for i, k := range trusted {
-			if se.KeyID != "" && se.KeyID != k.ID {
+			if !active[i] || (se.KeyID != "" && se.KeyID != k.ID) {
 				continue
 			}
 			if verifyPAE(k.Algorithm, keys[i], pae, sig) {
-				return DSSEResult{KeyID: k.ID, Payload: payload}, nil
+				der, _ := x509.MarshalPKIXPublicKey(keys[i])
+				verified[string(der)] = k.ID
 			}
 		}
 	}
-	return DSSEResult{}, errors.New("none of the dsse envelope signatures verified under a trusted key")
+	if len(verified) < threshold {
+		return DSSEResult{}, fmt.Errorf("%d distinct trusted signature(s) verified, %d required", len(verified), threshold)
+	}
+	first := ""
+	for _, id := range verified {
+		if first == "" || id < first {
+			first = id
+		}
+	}
+	return DSSEResult{KeyID: first, Payload: payload}, nil
 }
 
 // StatementSubjectDigest checks that a verified in-toto statement is about exactly this artifact digest ("sha256:<hex>" or "<hex>").
 func StatementSubjectDigest(payload []byte, artifactDigest string) error {
+	if err := rejectDuplicateKeys(payload); err != nil {
+		return err
+	}
 	var st struct {
 		Type    string `json:"_type"`
 		Subject []struct {
@@ -395,4 +452,51 @@ func verifySignature(pubKey crypto.PublicKey, hashed []byte, sig []byte) error {
 	default:
 		return errors.New("unsupported public key type")
 	}
+}
+
+// rejectDuplicateKeys makes the statement unambiguous: Go keeps the last of two equal keys, other parsers the first, so a statement with two
+// "subject" members could show a verifier one artifact and a consumer another.
+func rejectDuplicateKeys(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		d, ok := tok.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch d {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				k := kt.(string)
+				if seen[k] {
+					return fmt.Errorf("in-toto statement has the duplicate member %q", k)
+				}
+				seen[k] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = dec.Token()
+		return err
+	}
+	if err := walk(); err != nil {
+		return fmt.Errorf("in-toto statement is not valid JSON: %w", err)
+	}
+	return nil
 }

@@ -150,7 +150,7 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 				deny("SKGATE-SIGSTORE-INVALID", err.Error())
 			}
 		} else if req.Evidence.DSSEEnvelope != nil && len(e.Policy.Signatures.TrustedKeys) > 0 {
-			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType)
+			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType, e.Policy.Signatures.Threshold, now)
 			if err == nil {
 				err = attestation.StatementSubjectDigest(res.Payload, req.Subject.Digest) // a valid signature for another artifact is not evidence for this one
 			}
@@ -170,7 +170,7 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 			}
 		} else if req.Evidence.DSSEEnvelope != nil {
 			// DSSE in-toto provenance: signed by a trusted key, of the in-toto type, about exactly this artifact. A payloadType alone proves nothing.
-			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType)
+			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType, e.Policy.Signatures.Threshold, now)
 			if err == nil {
 				err = attestation.StatementSubjectDigest(res.Payload, req.Subject.Digest)
 			}

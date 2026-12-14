@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 const inToto = "application/vnd.in-toto+json"
@@ -64,7 +65,7 @@ func TestEnvelopeFromTheReferenceImplementationVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := []TrustedKey{{ID: "ref", Algorithm: AlgEd25519, PublicKeyPEM: v.Ed.PEM}}
-	res, err := NewVerifier().VerifyDSSE(v.Ed.Envelope, keys, inToto) // keyid in that envelope is empty
+	res, err := NewVerifier().VerifyDSSE(v.Ed.Envelope, keys, inToto, 1, time.Now()) // keyid in that envelope is empty
 	if err != nil {
 		t.Fatalf("reference envelope rejected: %v", err)
 	}
@@ -85,7 +86,7 @@ func TestRealSkilProvenanceVerifies(t *testing.T) {
 	}
 	pk, _ := os.ReadFile("testdata/skil-provenance-key.pem")
 	keys := []TrustedKey{{ID: env.Signatures[0].KeyID, Algorithm: AlgEd25519, PublicKeyPEM: string(pk)}}
-	res, err := NewVerifier().VerifyDSSE(env, keys, inToto)
+	res, err := NewVerifier().VerifyDSSE(env, keys, inToto, 1, time.Now())
 	if err != nil {
 		t.Fatalf("skil provenance rejected: %v", err)
 	}
@@ -103,7 +104,7 @@ func TestNegativeCases(t *testing.T) {
 	good := TrustedKey{ID: "k1", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub)}
 	payload := statement(strings.Repeat("a", 64))
 	v := NewVerifier()
-	if _, err := v.VerifyDSSE(edEnvelope(t, priv, "k1", payload), []TrustedKey{good}, inToto); err != nil {
+	if _, err := v.VerifyDSSE(edEnvelope(t, priv, "k1", payload), []TrustedKey{good}, inToto, 1, time.Now()); err != nil {
 		t.Fatalf("baseline: %v", err)
 	}
 	mut := func(f func(*DSSEEnvelope)) DSSEEnvelope { e := edEnvelope(t, priv, "k1", payload); f(&e); return e }
@@ -132,7 +133,18 @@ func TestNegativeCases(t *testing.T) {
 		}), []TrustedKey{good}, inToto},
 		"raw signature text": {mut(func(e *DSSEEnvelope) { e.Signatures[0].Sig = string(ed25519.Sign(priv, PAE(inToto, payload))) }), []TrustedKey{good}, inToto},
 		"declared ecdsa but PEM is ed25519 (algorithm confusion)": {edEnvelope(t, priv, "k1", payload), []TrustedKey{{ID: "k1", Algorithm: AlgECDSAP256, PublicKeyPEM: pemOf(t, pub)}}, inToto},
-		"unknown algorithm": {edEnvelope(t, priv, "k1", payload), []TrustedKey{{ID: "k1", Algorithm: "rsa", PublicKeyPEM: pemOf(t, pub)}}, inToto},
+		"unknown algorithm":                        {edEnvelope(t, priv, "k1", payload), []TrustedKey{{ID: "k1", Algorithm: "rsa", PublicKeyPEM: pemOf(t, pub)}}, inToto},
+		"payload with a newline inside the base64": {mut(func(e *DSSEEnvelope) { e.Payload = e.Payload[:8] + "\n" + e.Payload[8:] }), []TrustedKey{good}, inToto},
+		"non-canonical trailing bits": {mut(func(e *DSSEEnvelope) { // same 64 signature bytes, but the unused low bits of the last character are set
+			const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+			sg := e.Signatures[0].Sig
+			i := strings.IndexByte(alpha, sg[len(sg)-3])
+			e.Signatures[0].Sig = sg[:len(sg)-3] + string(alpha[i|1]) + sg[len(sg)-2:]
+		}), []TrustedKey{good}, inToto},
+		"payload over the size limit": {mut(func(e *DSSEEnvelope) { e.Payload = strings.Repeat("QUFB", maxDSSEPayload/4+1) }), []TrustedKey{good}, inToto},
+		"key not yet valid":           {edEnvelope(t, priv, "k1", payload), []TrustedKey{{ID: "k1", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub), NotBefore: time.Now().Add(time.Hour).Format(time.RFC3339)}}, inToto},
+		"key expired (rotated out)":   {edEnvelope(t, priv, "k1", payload), []TrustedKey{{ID: "k1", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub), NotAfter: time.Now().Add(-time.Hour).Format(time.RFC3339)}}, inToto},
+		"invalid validity bound":      {edEnvelope(t, priv, "k1", payload), []TrustedKey{{ID: "k1", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub), NotAfter: "tomorrow"}}, inToto},
 		"too many signatures": {mut(func(e *DSSEEnvelope) {
 			for i := 0; i < 20; i++ {
 				e.Signatures = append(e.Signatures, e.Signatures[0])
@@ -140,7 +152,7 @@ func TestNegativeCases(t *testing.T) {
 		}), []TrustedKey{good}, inToto},
 	}
 	for name, c := range cases {
-		if _, err := v.VerifyDSSE(c.env, c.keys, c.typ); err == nil {
+		if _, err := v.VerifyDSSE(c.env, c.keys, c.typ, 1, time.Now()); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -153,11 +165,11 @@ func TestECDSAP256SignsTheHashOfThePAE(t *testing.T) {
 	sig, _ := ecdsa.SignASN1(rand.Reader, k, h[:])
 	env := DSSEEnvelope{PayloadType: inToto, Payload: base64.URLEncoding.EncodeToString(payload), Signatures: []DSSESignature{{Sig: base64.StdEncoding.EncodeToString(sig)}}}
 	key := TrustedKey{ID: "e", Algorithm: AlgECDSAP256, PublicKeyPEM: pemOf(t, &k.PublicKey)}
-	if _, err := NewVerifier().VerifyDSSE(env, []TrustedKey{key}, inToto); err != nil {
+	if _, err := NewVerifier().VerifyDSSE(env, []TrustedKey{key}, inToto, 1, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	p384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	if _, err := NewVerifier().VerifyDSSE(env, []TrustedKey{{ID: "e", Algorithm: AlgECDSAP256, PublicKeyPEM: pemOf(t, &p384.PublicKey)}}, inToto); err == nil {
+	if _, err := NewVerifier().VerifyDSSE(env, []TrustedKey{{ID: "e", Algorithm: AlgECDSAP256, PublicKeyPEM: pemOf(t, &p384.PublicKey)}}, inToto, 1, time.Now()); err == nil {
 		t.Fatal("a P-384 key must not be accepted as P-256")
 	}
 }
@@ -174,5 +186,57 @@ func TestStatementBinding(t *testing.T) {
 	}
 	if StatementSubjectDigest(statement(d), "sha256:short") == nil {
 		t.Error("a malformed artifact digest was accepted")
+	}
+}
+
+func TestThresholdCountsDistinctKeyMaterialOnly(t *testing.T) {
+	pub1, priv1, _ := ed25519.GenerateKey(rand.Reader)
+	pub2, priv2, _ := ed25519.GenerateKey(rand.Reader)
+	k1 := TrustedKey{ID: "a", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub1)}
+	k1again := TrustedKey{ID: "a-copy", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub1)} // same key under a second id
+	k2 := TrustedKey{ID: "b", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, pub2)}
+	payload := statement(strings.Repeat("e", 64))
+	e := edEnvelope(t, priv1, "", payload)
+	e.Signatures = append(e.Signatures, e.Signatures[0], e.Signatures[0]) // the same signature repeated
+	if _, err := NewVerifier().VerifyDSSE(e, []TrustedKey{k1, k1again, k2}, inToto, 2, time.Now()); err == nil {
+		t.Fatal("one key counted several times")
+	}
+	e.Signatures = append(e.Signatures, edEnvelope(t, priv2, "", payload).Signatures[0])
+	if _, err := NewVerifier().VerifyDSSE(e, []TrustedKey{k1, k1again, k2}, inToto, 2, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewVerifier().VerifyDSSE(e, []TrustedKey{k1, k2}, inToto, 3, time.Now()); err == nil {
+		t.Fatal("threshold 3 satisfied by 2 keys")
+	}
+}
+
+func TestRotationOverlapAcceptsEitherWindowKey(t *testing.T) {
+	oldPub, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
+	newPub, newPriv, _ := ed25519.GenerateKey(rand.Reader)
+	now := time.Now()
+	keys := []TrustedKey{
+		{ID: "old", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, oldPub), NotAfter: now.Add(time.Hour).Format(time.RFC3339)},
+		{ID: "new", Algorithm: AlgEd25519, PublicKeyPEM: pemOf(t, newPub), NotBefore: now.Add(-time.Hour).Format(time.RFC3339)},
+	}
+	p := statement(strings.Repeat("f", 64))
+	for _, priv := range []ed25519.PrivateKey{oldPriv, newPriv} {
+		if _, err := NewVerifier().VerifyDSSE(edEnvelope(t, priv, "", p), keys, inToto, 1, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewVerifier().VerifyDSSE(edEnvelope(t, oldPriv, "", p), keys, inToto, 1, now.Add(2*time.Hour)); err == nil {
+		t.Fatal("the rotated-out key still verifies")
+	}
+}
+
+func TestAmbiguousStatementsAreRejected(t *testing.T) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	dup := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"digest":{"sha256":"` + b + `"}}],"subject":[{"digest":{"sha256":"` + a + `"}}]}`
+	if StatementSubjectDigest([]byte(dup), "sha256:"+a) == nil {
+		t.Fatal("duplicate subject member accepted")
+	}
+	dupDigest := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"digest":{"sha256":"` + b + `","sha256":"` + a + `"}}]}`
+	if StatementSubjectDigest([]byte(dupDigest), "sha256:"+a) == nil {
+		t.Fatal("duplicate digest member accepted")
 	}
 }

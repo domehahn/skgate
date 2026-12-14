@@ -38,6 +38,8 @@ type SignaturePolicy struct {
 	TrustedIdentities []string `json:"trusted_identities"`
 	// TrustedKeys are the reviewed DSSE verification keys (id, algorithm, PEM). DSSE evidence is verified only against these.
 	TrustedKeys []attestation.TrustedKey `json:"trusted_keys,omitempty"`
+	// Threshold is the number of distinct trusted keys that must sign (default 1).
+	Threshold int `json:"threshold,omitempty"`
 }
 
 type CapabilityPolicy struct {
@@ -105,6 +107,9 @@ func (p Policy) Validate() error {
 	}
 	if p.Signatures.Required && len(p.Signatures.TrustedIdentities) == 0 && len(p.Signatures.TrustedKeys) == 0 {
 		return fmt.Errorf("trusted_identities or trusted_keys required when signatures.required=true")
+	}
+	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
+		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
 	}
 	seen := map[string]bool{}
 	for _, k := range p.Signatures.TrustedKeys {

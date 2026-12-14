@@ -14,6 +14,13 @@ skgate verifies DSSE envelopes (https://github.com/secure-systems-lab/dsse/blob/
   signature for another artifact is not evidence for this one. The same checks apply to DSSE provenance (`provenance.required`); a payload type
   alone is no longer accepted as provenance.
 
+* Limits (fail closed): at most 16 signatures, 64 trusted keys, 1 MiB of payload text. Base64 must be canonical (no whitespace, no non-zero padding bits).
+* `signatures.threshold` (default 1): the number of **distinct key materials** that must verify; repeating one signature, or listing one key under two
+  ids, does not add up.
+* The in-toto statement must not contain duplicate JSON members (parsers disagree on which one wins).
+* Key rotation: `not_before` / `not_after` (RFC 3339) per trusted key; during a rotation both keys are listed with overlapping windows, afterwards the
+  old one expires and is removed. A malformed bound is a policy error, not "unbounded".
+
 ## Policy
 
 ```json
