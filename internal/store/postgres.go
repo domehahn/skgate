@@ -37,8 +37,14 @@ func (s *SQLStore) SaveDecision(d admission.Decision) error {
 INSERT INTO decisions (decision_id, schema_version, decision, subject_name, subject_version, subject_digest, environment, policy_name, policy_digest, evaluated_at, data)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (decision_id) DO NOTHING`
-	_, err = s.db.Exec(query, d.DecisionID, d.SchemaVersion, d.Decision, d.Subject.Name, d.Subject.Version, d.Subject.Digest, d.Environment, d.PolicyName, d.PolicyDigest, d.EvaluatedAt.UTC(), string(b))
-	return err
+	res, err := s.db.Exec(query, d.DecisionID, d.SchemaVersion, d.Decision, d.Subject.Name, d.Subject.Version, d.Subject.Digest, d.Environment, d.PolicyName, d.PolicyDigest, d.EvaluatedAt.UTC(), string(b))
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("decision_id %q already exists: decision ids are unique", d.DecisionID)
+	}
+	return nil
 }
 
 func (s *SQLStore) GetDecisions() ([]admission.Decision, error) {

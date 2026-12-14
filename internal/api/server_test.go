@@ -2,144 +2,221 @@ package api
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
 	"github.com/domehahn/skgate/internal/auth"
+	"github.com/domehahn/skgate/internal/contract"
+	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
+	"github.com/domehahn/skgate/internal/testutil"
 )
 
-func TestProductionRequiresAuth(t *testing.T) {
+const digestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func newServer(t *testing.T, production bool) (*Server, ed25519.PrivateKey, *contract.Signer) {
+	t.Helper()
+	priv, key := testutil.Key(t, "ev-1")
 	p := policy.Policy{
 		SchemaVersion: "1.0.0",
 		Name:          "p",
 		Environments:  []string{"prod"},
-		Assurance:     policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0"},
+		Assurance:     policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true},
+		Signatures:    policy.SignaturePolicy{TrustedKeys: []attestation.TrustedKey{key}},
 		Risk:          policy.RiskPolicy{Maximum: "low"},
 		Runtime:       policy.RuntimePolicy{TimeoutSeconds: 1, MaxOutputBytes: 1},
 	}
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	keyFile := filepath.Join(t.TempDir(), "k")
+	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(sk)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := contract.LoadSigner(keyFile, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	st, _ := store.NewFileStore(t.TempDir())
-	s := New(admission.New(p), st, "", true, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	s := New(admission.New(p).WithSigner(signer), st, "admin-token-0123456789", production, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	return s, priv, signer
+}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/evaluate", nil)
+func do(s *Server, method, path, token string, body any) *httptest.ResponseRecorder {
+	var rd *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
-	if rr.Code != http.StatusServiceUnavailable {
+	return rr
+}
+
+func evalBody(priv ed25519.PrivateKey, digest string) admission.EvaluationRequest {
+	return admission.EvaluationRequest{
+		Subject:     admission.ArtifactSubject{Name: "skill", Version: "1.0.0", Digest: digest},
+		Environment: "prod",
+		Evidence:    admission.Evidence{SubjectDigest: digest, SecurityEvidence: testutil.Sign(testutil.Clean(digest, time.Now()), priv, "ev-1")},
+	}
+}
+
+// No Authorization header is a 401 in every mode: there is no anonymous or development admin.
+func TestNoAuthorizationHeaderIs401InEveryMode(t *testing.T) {
+	for _, prod := range []bool{true, false} {
+		s, _, _ := newServer(t, prod)
+		for _, ep := range []struct{ m, p string }{
+			{"POST", "/api/v1/evaluate"}, {"POST", "/api/v1/revocations"}, {"POST", "/api/v1/promotions"}, {"POST", "/api/v1/quarantines"},
+			{"DELETE", "/api/v1/quarantines?id=x"}, {"GET", "/api/v1/decisions"}, {"GET", "/api/v1/decisions/x/status"}, {"GET", "/api/v1/revocations"},
+		} {
+			if rr := do(s, ep.m, ep.p, "", nil); rr.Code != http.StatusUnauthorized {
+				t.Errorf("production=%v %s %s: got %d, want 401", prod, ep.m, ep.p, rr.Code)
+			}
+		}
+		if rr := do(s, "GET", "/api/v1/decisions", "wrong-token", nil); rr.Code != http.StatusUnauthorized {
+			t.Errorf("wrong token: got %d", rr.Code)
+		}
+	}
+}
+
+func TestAuditIdentitiesComeOnlyFromTheAuthenticatedCaller(t *testing.T) {
+	s, priv, _ := newServer(t, true)
+	s.authenticator.RegisterAPIToken("promo-token-0123456789", auth.RolePromoter)
+	s.authenticator.RegisterAPIToken("sec-token-0123456789", auth.RoleSecurityReviewer)
+
+	rr := do(s, "POST", "/api/v1/evaluate", "admin-token-0123456789", evalBody(priv, digestA))
+	var dec admission.Decision
+	_ = json.Unmarshal(rr.Body.Bytes(), &dec)
+	if dec.Decision != admission.Allow {
+		t.Fatalf("got %s %v", dec.Decision, dec.Reasons)
+	}
+	if dec.RequestedBy != auth.TokenSubject("admin-token-0123456789") {
+		t.Fatalf("requested_by = %q", dec.RequestedBy)
+	}
+
+	// A body that names the actor is refused outright (unknown field), for every audit identity.
+	forged := map[string]map[string]any{
+		"/api/v1/promotions":  {"decision_id": dec.DecisionID, "digest": digestA, "environment": "prod", "promoted_by": "alice"},
+		"/api/v1/revocations": {"digest": digestA, "environment": "prod", "revoked_by": "alice"},
+		"/api/v1/quarantines": {"digest": digestA, "environment": "prod", "quarantined_by": "alice"},
+	}
+	for path, body := range forged {
+		if rr := do(s, "POST", path, "admin-token-0123456789", body); rr.Code != http.StatusBadRequest {
+			t.Errorf("%s with an actor in the body: got %d, want 400", path, rr.Code)
+		}
+	}
+
+	// Without the forged field the identity is the token holder's.
+	if rr := do(s, "POST", "/api/v1/promotions", "promo-token-0123456789", map[string]any{"decision_id": dec.DecisionID, "digest": digestA, "environment": "prod"}); rr.Code != 201 {
+		t.Fatalf("promotion: %d %s", rr.Code, rr.Body)
+	}
+	if rr := do(s, "POST", "/api/v1/revocations", "admin-token-0123456789", map[string]any{"digest": digestA, "environment": "prod"}); rr.Code != 201 {
+		t.Fatalf("revocation: %d %s", rr.Code, rr.Body)
+	}
+	if rr := do(s, "POST", "/api/v1/quarantines", "sec-token-0123456789", map[string]any{"digest": digestA, "environment": "prod"}); rr.Code != 201 {
+		t.Fatalf("quarantine: %d %s", rr.Code, rr.Body)
+	}
+	proms, _ := s.store.GetPromotions("")
+	revs, _ := s.store.GetRevocations("")
+	quars, _ := s.store.GetQuarantines("")
+	if proms[0].PromotedBy != auth.TokenSubject("promo-token-0123456789") {
+		t.Errorf("promoted_by = %q", proms[0].PromotedBy)
+	}
+	if revs[0].RevokedBy != auth.TokenSubject("admin-token-0123456789") {
+		t.Errorf("revoked_by = %q", revs[0].RevokedBy)
+	}
+	if quars[0].QuarantinedBy != auth.TokenSubject("sec-token-0123456789") {
+		t.Errorf("quarantined_by = %q", quars[0].QuarantinedBy)
+	}
+}
+
+func TestRolesAreEnforced(t *testing.T) {
+	s, _, _ := newServer(t, true)
+	s.authenticator.RegisterAPIToken("promo-token-0123456789", auth.RolePromoter)
+	if rr := do(s, "POST", "/api/v1/revocations", "promo-token-0123456789", map[string]any{"digest": digestA}); rr.Code != http.StatusForbidden {
+		t.Fatalf("promoter revoking: %d", rr.Code)
+	}
+}
+
+func TestSignedAllowDecisionAndStatusEndpoint(t *testing.T) {
+	s, priv, signer := newServer(t, true)
+	rr := do(s, "POST", "/api/v1/evaluate", "admin-token-0123456789", evalBody(priv, digestA))
+	var dec admission.Decision
+	_ = json.Unmarshal(rr.Body.Bytes(), &dec)
+	if dec.SignedDecision == nil {
+		t.Fatalf("ALLOW decision is not signed: %v", dec.Reasons)
+	}
+	p, err := contract.Verify(*dec.SignedDecision, signer.PublicKey(), time.Now())
+	if err != nil || p.DecisionID != dec.DecisionID || p.ArtifactDigest != digestA {
+		t.Fatalf("signed decision: %v %+v", err, p)
+	}
+
+	status := func() (int, map[string]any) {
+		rr := do(s, "GET", "/api/v1/decisions/"+dec.DecisionID+"/status", "admin-token-0123456789", nil)
+		var m map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &m)
+		return rr.Code, m
+	}
+	if code, m := status(); code != 200 || m["valid"] != true {
+		t.Fatalf("fresh decision: %d %v", code, m)
+	}
+	if rr := do(s, "GET", "/api/v1/decisions/nope/status", "admin-token-0123456789", nil); rr.Code != 404 {
+		t.Fatalf("unknown decision: %d", rr.Code)
+	}
+	do(s, "POST", "/api/v1/revocations", "admin-token-0123456789", map[string]any{"digest": digestA, "environment": "prod"})
+	if code, m := status(); code != 200 || m["valid"] != false || m["status"] != "revoked" {
+		t.Fatalf("revoked decision still valid: %d %v", code, m)
+	}
+	// The same artifact now evaluates to DENY.
+	rr = do(s, "POST", "/api/v1/evaluate", "admin-token-0123456789", evalBody(priv, digestA))
+	var d2 admission.Decision
+	_ = json.Unmarshal(rr.Body.Bytes(), &d2)
+	if d2.Decision != admission.Deny || d2.SignedDecision != nil {
+		t.Fatalf("revoked artifact: %s signed=%v", d2.Decision, d2.SignedDecision != nil)
+	}
+}
+
+func TestDecisionIDsAreUnique(t *testing.T) {
+	s, _, _ := newServer(t, true)
+	d := admission.Decision{DecisionID: "dup", Decision: admission.Allow}
+	if err := s.store.SaveDecision(d); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveDecision(d); err == nil {
+		t.Fatal("a second decision with the same id was stored")
+	}
+}
+
+func TestRequestBodyClaimsAreRejectedAsUnknownFields(t *testing.T) {
+	s, _, _ := newServer(t, true)
+	body := []byte(`{"subject":{"name":"s","version":"1","digest":"` + digestA + `"},"environment":"prod","evidence":{"subject_digest":"` + digestA + `","signature_verified":true},"approvals":["x"]}`)
+	req := httptest.NewRequest("POST", "/api/v1/evaluate", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer admin-token-0123456789")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("got %d", rr.Code)
 	}
 }
 
-func TestPromotionAndRevocationAPIs(t *testing.T) {
-	p := policy.Policy{
-		SchemaVersion: "1.0.0",
-		Name:          "p",
-		Environments:  []string{"prod"},
-		Assurance:     policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0"},
-		Risk:          policy.RiskPolicy{Maximum: "low"},
-		Runtime:       policy.RuntimePolicy{TimeoutSeconds: 1, MaxOutputBytes: 1},
-	}
-	st, _ := store.NewFileStore(t.TempDir())
-	s := New(admission.New(p), st, "admin-token", true, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	s.authenticator.RegisterAPIToken("promo-token", auth.RolePromoter)
-
-	// 0. Perform valid ALLOW evaluation first
-	evalReq := admission.EvaluationRequest{
-		Subject: admission.ArtifactSubject{
-			Name:    "skill",
-			Version: "1.0.0",
-			Digest:  "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		},
-		Environment: "prod",
-		Evidence: admission.Evidence{
-			SubjectDigest:   "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			Provider:        "skil",
-			ProviderVersion: "0.6.0",
-			Passed:          true,
-			Complete:        true,
-			Risk:            "low",
-		},
-	}
-	bEval, _ := json.Marshal(evalReq)
-	reqEval := httptest.NewRequest(http.MethodPost, "/api/v1/evaluate", bytes.NewReader(bEval))
-	reqEval.Header.Set("Authorization", "Bearer admin-token")
-	rrEval := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rrEval, reqEval)
-
-	var dec admission.Decision
-	_ = json.Unmarshal(rrEval.Body.Bytes(), &dec)
-	if dec.Decision != admission.Allow {
-		t.Fatalf("expected initial evaluation ALLOW, got %s", dec.Decision)
-	}
-
-	// 1. Promote digest bound to decision_id
-	promoReq := store.Promotion{
-		DecisionID:  dec.DecisionID,
-		Digest:      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		Environment: "prod",
-		PromotedBy:  "alice",
-		Reason:      "approved release",
-	}
-	b, _ := json.Marshal(promoReq)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/promotions", bytes.NewReader(b))
-	req.Header.Set("Authorization", "Bearer promo-token")
-	rr := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, req)
-	if rr.Code != http.StatusCreated {
-		t.Fatalf("expected 201 Created, got %d body=%s", rr.Code, rr.Body.String())
-	}
-
-	// 2. Revoke digest
-	revReq := store.Revocation{
-		Digest:      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		Environment: "prod",
-		RevokedBy:   "security-team",
-		Reason:      "security issue",
-	}
-	b2, _ := json.Marshal(revReq)
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/revocations", bytes.NewReader(b2))
-	req2.Header.Set("Authorization", "Bearer admin-token")
-	rr2 := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr2, req2)
-	if rr2.Code != http.StatusCreated {
-		t.Fatalf("expected 201 Created, got %d body=%s", rr2.Code, rr2.Body.String())
-	}
-
-	// 3. Verify Revocation causes subsequent evaluation DENY
-	b3, _ := json.Marshal(evalReq)
-	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/evaluate", bytes.NewReader(b3))
-	req3.Header.Set("Authorization", "Bearer admin-token")
-	rr3 := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr3, req3)
-
-	var dec3 admission.Decision
-	_ = json.Unmarshal(rr3.Body.Bytes(), &dec3)
-	if dec3.Decision != admission.Deny {
-		t.Fatalf("expected DENY for revoked artifact, got %s", dec3.Decision)
-	}
-}
-
 func TestReadyzHealthProbe(t *testing.T) {
-	p := policy.Policy{
-		SchemaVersion: "1.0.0",
-		Name:          "p",
-		Environments:  []string{"prod"},
-		Assurance:     policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0"},
-		Risk:          policy.RiskPolicy{Maximum: "low"},
-		Runtime:       policy.RuntimePolicy{TimeoutSeconds: 1, MaxOutputBytes: 1},
-	}
-	st, _ := store.NewFileStore(t.TempDir())
-	s := New(admission.New(p), st, "admin-token", true, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-
-	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	rr := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, req)
-
+	s, _, _ := newServer(t, true)
+	rr := do(s, "GET", "/readyz", "", nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for /readyz, got %d body=%s", rr.Code, rr.Body.String())
 	}

@@ -54,6 +54,18 @@ func (fs *FileStore) Ping() error {
 func (fs *FileStore) SaveDecision(d admission.Decision) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if d.DecisionID == "" {
+		return fmt.Errorf("decision has no decision_id")
+	}
+	existing, err := readNDJSON[admission.Decision](fs.decisions)
+	if err != nil {
+		return err
+	}
+	for _, e := range existing {
+		if e.DecisionID == d.DecisionID {
+			return fmt.Errorf("decision_id %q already exists: decision ids are unique", d.DecisionID)
+		}
+	}
 	return appendNDJSON(fs.decisions, d)
 }
 

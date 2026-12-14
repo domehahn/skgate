@@ -31,6 +31,10 @@ type AssurancePolicy struct {
 	MinimumVersion  string `json:"minimum_version"`
 	MaximumAge      string `json:"maximum_age"`
 	RequireComplete bool   `json:"require_complete"`
+	// AllowUnsignedEvidence is a TEST-ONLY switch: the assurance claims (passed, complete, risk, capabilities, provider, completed_at) are then
+	// taken from the request body instead of signed evidence. Decisions made this way are never signed for skrun, and the server refuses to
+	// start with this set when run with --production.
+	AllowUnsignedEvidence bool `json:"allow_unsigned_evidence,omitempty"`
 }
 
 type SignaturePolicy struct {
@@ -45,6 +49,9 @@ type SignaturePolicy struct {
 type CapabilityPolicy struct {
 	Deny             []string `json:"deny"`
 	ApprovalRequired []string `json:"approval_required"`
+	// ApproverKeys are the reviewed keys whose signed approval records can satisfy approval_required. They must be distinct from the
+	// evidence keys (signatures.trusted_keys): whoever produces evidence cannot approve its own capabilities.
+	ApproverKeys []attestation.TrustedKey `json:"approver_keys,omitempty"`
 }
 
 type ProvenancePolicy struct {
@@ -123,11 +130,47 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("signatures.trusted_keys[%s]: unsupported algorithm %q", k.ID, k.Algorithm)
 		}
 	}
+	if !p.Assurance.AllowUnsignedEvidence && len(p.Signatures.TrustedKeys) == 0 {
+		return fmt.Errorf("signatures.trusted_keys is required: assurance evidence is only accepted as signed skil evidence")
+	}
+	evidenceKeys := map[string]bool{}
+	for _, k := range p.Signatures.TrustedKeys {
+		m, err := k.Material()
+		if err != nil {
+			return fmt.Errorf("signatures.trusted_keys[%s]: %w", k.ID, err)
+		}
+		evidenceKeys[string(m)] = true
+	}
+	approverIDs := map[string]bool{}
+	for _, k := range p.Capabilities.ApproverKeys {
+		if k.ID == "" || approverIDs[k.ID] {
+			return fmt.Errorf("capabilities.approver_keys: key ids must be non-empty and unique")
+		}
+		approverIDs[k.ID] = true
+		m, err := k.Material()
+		if err != nil {
+			return fmt.Errorf("capabilities.approver_keys[%s]: %w", k.ID, err)
+		}
+		if evidenceKeys[string(m)] {
+			return fmt.Errorf("capabilities.approver_keys[%s] is also an evidence key: separation of duties requires distinct keys", k.ID)
+		}
+	}
 	if p.Runtime.TimeoutSeconds <= 0 {
 		return fmt.Errorf("runtime.timeout_seconds must be > 0")
 	}
 	if p.Runtime.MaxOutputBytes <= 0 {
 		return fmt.Errorf("runtime.max_output_bytes must be > 0")
+	}
+	return nil
+}
+
+// ValidateProduction adds the checks that only hold in production: no test-only switches.
+func (p Policy) ValidateProduction() error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p.Assurance.AllowUnsignedEvidence {
+		return fmt.Errorf("assurance.allow_unsigned_evidence is test-only and refused in production")
 	}
 	return nil
 }

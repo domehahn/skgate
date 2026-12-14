@@ -5,8 +5,8 @@ import (
 	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
-
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,34 +98,56 @@ func (a *Authenticator) RegisterRSAPublicKey(kid string, pubKey *rsa.PublicKey) 
 	a.rsaKeys[kid] = pubKey
 }
 
+// Principal is the authenticated caller: the only source of identities written to audit records (revoked_by, promoted_by, quarantined_by,
+// requested_by, the requester of an approval check). Nothing in a request body can set or override it.
+type Principal struct {
+	Subject string
+	Role    Role
+}
+
+// TokenSubject is the audit identity of a static API token: a short fingerprint, never the token itself.
+func TokenSubject(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "token:" + hex.EncodeToString(sum[:6])
+}
+
 func (a *Authenticator) Authenticate(authHeader string) (Role, error) {
+	p, err := a.AuthenticatePrincipal(authHeader)
+	return p.Role, err
+}
+
+// AuthenticatePrincipal verifies the Authorization header and returns who the caller is and which role they hold.
+func (a *Authenticator) AuthenticatePrincipal(authHeader string) (Principal, error) {
 	if authHeader == "" {
-		return "", errors.New("missing authorization header")
+		return Principal{}, errors.New("missing authorization header")
 	}
 	parts := strings.SplitN(authHeader, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", errors.New("invalid authorization header format")
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return Principal{}, errors.New("invalid authorization header format")
 	}
 	token := parts[1]
 
 	// 1. Check if token matches static API token
 	if role, ok := a.apiTokens[token]; ok {
-		return role, nil
+		return Principal{Subject: TokenSubject(token), Role: role}, nil
 	}
 
 	// 2. Try parsing as OIDC JWT token
 	claims, err := a.ParseJWT(token)
 	if err == nil {
+		if strings.TrimSpace(claims.Subject) == "" {
+			return Principal{}, errors.New("token has no subject: no identity to attribute the action to")
+		}
+		role := RoleViewer
 		if claims.Role != "" {
-			return claims.Role, nil
+			role = claims.Role
+		} else if len(claims.Roles) > 0 {
+			role = claims.Roles[0]
 		}
-		if len(claims.Roles) > 0 {
-			return claims.Roles[0], nil
-		}
-		return RoleViewer, nil
+		return Principal{Subject: "jwt:" + claims.Subject, Role: role}, nil
 	}
 
-	return "", fmt.Errorf("authentication failed: %w", err)
+	return Principal{}, fmt.Errorf("authentication failed: %w", err)
 }
 
 func (a *Authenticator) ParseJWT(tokenStr string) (*JWTClaims, error) {

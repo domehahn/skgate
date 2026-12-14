@@ -2,21 +2,29 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
 	"github.com/domehahn/skgate/internal/api"
 	"github.com/domehahn/skgate/internal/auth"
+	"github.com/domehahn/skgate/internal/contract"
+	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 )
@@ -70,13 +78,15 @@ func run(args []string) error {
 		return runBackup(args[1:])
 	case "restore":
 		return runRestore(args[1:])
+	case "keygen":
+		return runKeygen(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 }
 
 func usage() error {
-	fmt.Println("skgate - agent skill admission and governance plane\n\ncommands: version, policy validate, evaluate, serve, doctor, promote, revoke, promotions, revocations, quarantine, unquarantine, quarantines, reassess, affected, inventory, backup, restore")
+	fmt.Println("skgate - agent skill admission and governance plane\n\ncommands: version, policy validate, evaluate, serve, doctor, promote, revoke, promotions, revocations, quarantine, unquarantine, quarantines, reassess, affected, inventory, backup, restore, keygen")
 	return nil
 }
 
@@ -108,6 +118,8 @@ func runEvaluate(args []string) error {
 	dd := fs.String("data-dir", "./data", "data directory for file store")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN connection string for postgres engine")
+	keyFile := fs.String("decision-key-file", "", "hex Ed25519 private key; signs ALLOW decisions (Decision Contract v1)")
+	prod := fs.Bool("production", false, "refuse test-only policy switches and require --decision-key-file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -123,22 +135,41 @@ func runEvaluate(args []string) error {
 		return err
 	}
 	var req admission.EvaluationRequest
-	if err := json.Unmarshal(b, &req); err != nil {
-		return err
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return fmt.Errorf("evaluation request: %w", err)
+	}
+	if *prod {
+		if err := p.ValidateProduction(); err != nil {
+			return err
+		}
+		if *keyFile == "" {
+			return errors.New("--production requires --decision-key-file")
+		}
 	}
 
 	st, err := store.NewStore(*storage, *dd, *dsn)
 	if err != nil {
 		return fmt.Errorf("storage initialization failed: %w", err)
 	}
-	evaluator := admission.New(p)
+	evaluator := admission.New(p).WithProduction(*prod)
 	if st != nil {
 		evaluator = evaluator.WithRevocations(st).WithQuarantines(st)
 	}
+	if *keyFile != "" {
+		signer, err := contract.LoadSigner(*keyFile, "")
+		if err != nil {
+			return err
+		}
+		evaluator = evaluator.WithSigner(signer)
+	}
 
-	d := evaluator.Evaluate(req)
+	d := evaluator.EvaluateAs(req, cliIdentity())
 	if st != nil {
-		_ = st.SaveDecision(d)
+		if err := st.SaveDecision(d); err != nil {
+			return fmt.Errorf("cannot record the decision: %w", err)
+		}
 	}
 	enc, _ := json.MarshalIndent(d, "", "  ")
 	enc = append(enc, '\n')
@@ -179,7 +210,6 @@ func runPromote(args []string) error {
 	decisionID := fs.String("decision-id", "", "decision_id of prior ALLOW admission decision (required)")
 	digest := fs.String("digest", "", "artifact digest (sha256:<hex>)")
 	env := fs.String("env", "", "target environment")
-	by := fs.String("by", "cli", "promoted by user/service")
 	reason := fs.String("reason", "", "promotion reason")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
@@ -194,7 +224,7 @@ func runPromote(args []string) error {
 	if err != nil {
 		return err
 	}
-	p := store.Promotion{DecisionID: *decisionID, Digest: *digest, Environment: *env, PromotedBy: *by, Reason: *reason}
+	p := store.Promotion{DecisionID: *decisionID, Digest: *digest, Environment: *env, PromotedBy: cliIdentity(), Reason: *reason}
 	if err := st.Promote(p); err != nil {
 		return err
 	}
@@ -206,7 +236,6 @@ func runRevoke(args []string) error {
 	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
 	digest := fs.String("digest", "", "artifact digest (sha256:<hex>)")
 	env := fs.String("env", "", "target environment (optional)")
-	by := fs.String("by", "cli", "revoked by user/service")
 	reason := fs.String("reason", "", "revocation reason")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
@@ -221,7 +250,7 @@ func runRevoke(args []string) error {
 	if err != nil {
 		return err
 	}
-	r := store.Revocation{Digest: *digest, Environment: *env, RevokedBy: *by, Reason: *reason}
+	r := store.Revocation{Digest: *digest, Environment: *env, RevokedBy: cliIdentity(), Reason: *reason}
 	if err := st.Revoke(r); err != nil {
 		return err
 	}
@@ -277,7 +306,6 @@ func runQuarantine(args []string) error {
 	fs := flag.NewFlagSet("quarantine", flag.ContinueOnError)
 	digest := fs.String("digest", "", "artifact digest (sha256:<hex>)")
 	env := fs.String("env", "", "target environment (optional)")
-	by := fs.String("by", "cli", "quarantined by user/service")
 	reason := fs.String("reason", "", "quarantine reason")
 	incidentID := fs.String("incident-id", "", "incident ID reference")
 	dd := fs.String("data-dir", "./data", "data directory")
@@ -293,7 +321,7 @@ func runQuarantine(args []string) error {
 	if err != nil {
 		return err
 	}
-	q := store.Quarantine{Digest: *digest, Environment: *env, QuarantinedBy: *by, Reason: *reason, IncidentID: *incidentID}
+	q := store.Quarantine{Digest: *digest, Environment: *env, QuarantinedBy: cliIdentity(), Reason: *reason, IncidentID: *incidentID}
 	if err := st.Quarantine(q); err != nil {
 		return err
 	}
@@ -346,12 +374,17 @@ func runQuarantines(args []string) error {
 	return nil
 }
 
+// runReassess re-evaluates earlier decisions against the current policy, revocations and quarantines. It needs the signed evidence of each
+// decision (--evidence-dir/<hex digest>.json, a DSSE security evidence envelope): skgate never invents evidence, so a decision without
+// retrievable signed evidence is reported as REASSESS_REQUIRED and is not turned into an ALLOW.
 func runReassess(args []string) error {
 	fs := flag.NewFlagSet("reassess", flag.ContinueOnError)
 	pp := fs.String("policy", "", "policy JSON file (required)")
+	evDir := fs.String("evidence-dir", "", "directory with <sha256 hex of the artifact>.json signed security evidence envelopes")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN for postgres engine")
+	keyFile := fs.String("decision-key-file", "", "hex Ed25519 private key; signs ALLOW decisions (Decision Contract v1)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -371,24 +404,46 @@ func runReassess(args []string) error {
 		return err
 	}
 	evaluator := admission.New(p).WithRevocations(st).WithQuarantines(st)
+	if *keyFile != "" {
+		signer, err := contract.LoadSigner(*keyFile, "")
+		if err != nil {
+			return err
+		}
+		evaluator = evaluator.WithSigner(signer)
+	}
 	var newDecisions []admission.Decision
 	for _, oldDec := range decs {
-		req := admission.EvaluationRequest{
-			Subject:     oldDec.Subject,
-			Environment: oldDec.Environment,
-			Evidence: admission.Evidence{
-				SchemaVersion:   "1.0.0",
-				SubjectDigest:   oldDec.Subject.Digest,
-				Provider:        p.Assurance.Provider,
-				ProviderVersion: p.Assurance.MinimumVersion,
-				CompletedAt:     time.Now().UTC(),
-				Complete:        true,
-				Passed:          true,
-				Risk:            "low",
-			},
+		req := admission.EvaluationRequest{Subject: oldDec.Subject, Environment: oldDec.Environment, Evidence: admission.Evidence{SubjectDigest: oldDec.Subject.Digest}}
+		var env *attestation.DSSEEnvelope
+		if *evDir != "" {
+			hexDigest := strings.TrimPrefix(oldDec.Subject.Digest, "sha256:")
+			if filepath.Base(hexDigest) == hexDigest { // the digest comes from the store; still never build a path from anything but one path element
+				if raw, rerr := os.ReadFile(filepath.Join(*evDir, hexDigest+".json")); rerr == nil {
+					var e attestation.DSSEEnvelope
+					if json.Unmarshal(raw, &e) == nil {
+						env = &e
+					}
+				}
+			}
 		}
-		newDec := evaluator.Evaluate(req)
-		_ = st.SaveDecision(newDec)
+		if env == nil {
+			nd := admission.Decision{
+				SchemaVersion: admission.DecisionSchemaVersion, DecisionID: "reassess-" + oldDec.DecisionID, Decision: admission.ReassessRequired,
+				Subject: oldDec.Subject, Environment: oldDec.Environment, PolicyName: p.Name, EvaluatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC(),
+				RequestedBy: cliIdentity(),
+				Reasons:     []admission.Reason{{Code: "SKGATE-REASSESS-NO-EVIDENCE", Message: "no signed security evidence is available for this artifact; re-run skil and evaluate again"}},
+			}
+			if err := st.SaveDecision(nd); err != nil && !strings.Contains(err.Error(), "already exists") {
+				return err
+			}
+			newDecisions = append(newDecisions, nd)
+			continue
+		}
+		req.Evidence.SecurityEvidence = env
+		newDec := evaluator.EvaluateAs(req, cliIdentity())
+		if err := st.SaveDecision(newDec); err != nil {
+			return err
+		}
 		newDecisions = append(newDecisions, newDec)
 	}
 	enc, _ := json.MarshalIndent(newDecisions, "", "  ")
@@ -530,34 +585,129 @@ func runRestore(args []string) error {
 	return st.Restore(data)
 }
 
+// cliIdentity is the audit identity of a local CLI action: the operating system user. It cannot be chosen by a flag.
+func cliIdentity() string {
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return "cli:" + u.Username
+	}
+	if n := os.Getenv("USER"); n != "" {
+		return "cli:" + n
+	}
+	return "cli:unknown"
+}
+
+// checkListenAddr refuses to expose a non-production server beyond the loopback interface unless the operator says so explicitly. An empty
+// host (":8081") listens on every interface and is therefore not loopback.
+func checkListenAddr(addr string, production, allowNonLoopback bool) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("--addr %q: %w", addr, err)
+	}
+	loopback := host == "localhost"
+	if ip := net.ParseIP(host); ip != nil {
+		loopback = ip.IsLoopback()
+	}
+	if !loopback && !production && !allowNonLoopback {
+		return fmt.Errorf("refusing to listen on %q: a non-production server is bound to the loopback interface only; use --production or the explicit --allow-non-loopback flag", addr)
+	}
+	return nil
+}
+
+const minTokenLength = 16
+
+func runKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	priv := fs.String("out", "", "file for the hex Ed25519 private key (mode 0600, must not exist)")
+	pub := fs.String("pub-out", "", "file for the hex public key (what skrun --skgate-key-file holds)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *priv == "" || *pub == "" {
+		return errors.New("--out and --pub-out are required")
+	}
+	pk, sk, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(*priv, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(hex.EncodeToString(sk) + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.WriteFile(*pub, []byte(hex.EncodeToString(pk)+"\n"), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("key id %s\n", contract.KeyID(pk))
+	return nil
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	pp := fs.String("policy", "", "policy JSON")
-	addr := fs.String("addr", ":8081", "listen address")
+	addr := fs.String("addr", "127.0.0.1:8081", "listen address (non-loopback needs --production or --allow-non-loopback)")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", getEnvOrDefault("SKGATE_STORAGE_ENGINE", "file"), "storage engine (file, postgres)")
 	dsn := fs.String("dsn", os.Getenv("SKGATE_STORAGE_DSN"), "database DSN for postgres engine")
 	issuer := fs.String("oidc-issuer", os.Getenv("SKGATE_OIDC_ISSUER"), "expected OIDC JWT issuer (iss)")
 	audience := fs.String("oidc-audience", os.Getenv("SKGATE_OIDC_AUDIENCE"), "expected OIDC JWT audience (aud)")
-	prod := fs.Bool("production", false, "fail closed on missing auth")
+	prod := fs.Bool("production", false, "fail closed: refuse test-only policy switches, require a decision key")
+	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "hex Ed25519 private key that signs ALLOW decisions (Decision Contract v1); required with --production")
+	ttl := fs.Duration("decision-ttl", 24*time.Hour, "validity of a decision (never longer than the signed evidence)")
+	allowNonLoopback := fs.Bool("allow-non-loopback", false, "allow a NON-production server to listen beyond the loopback interface (unsafe)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *pp == "" {
 		return errors.New("--policy is required")
 	}
+	if err := checkListenAddr(*addr, *prod, *allowNonLoopback); err != nil {
+		return err
+	}
+	token := os.Getenv("SKGATE_API_TOKEN")
+	if len(token) < minTokenLength {
+		return fmt.Errorf("SKGATE_API_TOKEN is required in every mode (at least %d characters): there is no anonymous access", minTokenLength)
+	}
+	if *ttl <= 0 || *ttl > contract.MaxLifetime {
+		return fmt.Errorf("--decision-ttl must be between 1ns and %s", contract.MaxLifetime)
+	}
 	p, err := policy.Load(*pp)
 	if err != nil {
 		return err
+	}
+	var signer *contract.Signer
+	if *keyFile != "" {
+		if signer, err = contract.LoadSigner(*keyFile, ""); err != nil {
+			return err
+		}
+	}
+	if *prod {
+		if err := p.ValidateProduction(); err != nil {
+			return err
+		}
+		if signer == nil {
+			return errors.New("--production requires --decision-key-file: skrun accepts only signed decisions")
+		}
 	}
 	st, err := store.NewStore(*storage, *dd, *dsn)
 	if err != nil {
 		return err
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	srvAPI := api.New(admission.New(p).WithRevocations(st).WithQuarantines(st), st, os.Getenv("SKGATE_API_TOKEN"), *prod, logger)
+	ev := admission.New(p).WithRevocations(st).WithQuarantines(st)
+	ev.DecisionTTL = *ttl
+	if signer != nil {
+		ev = ev.WithSigner(signer)
+		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex())
+	}
+	srvAPI := api.New(ev, st, token, *prod, logger)
 	if *issuer != "" || *audience != "" {
-		authenticator := auth.NewAuthenticator(os.Getenv("SKGATE_API_TOKEN"), nil).WithIssuer(*issuer).WithAudience(*audience)
+		authenticator := auth.NewAuthenticator(token, nil).WithIssuer(*issuer).WithAudience(*audience)
 		srvAPI.WithAuthenticator(authenticator)
 	}
 

@@ -24,46 +24,42 @@ type ArtifactSubject struct {
 	Digest  string `json:"digest"`
 }
 
+// Evidence is what the caller submits. The assurance facts (passed, complete, risk, capabilities, provider, provider version, completion time)
+// are NOT taken from it: they are derived from SecurityEvidence, a DSSE envelope signed by a key of the policy (see DeriveAssurance). The
+// claim fields below exist only so a caller that states them is checked: a claim that differs from the derived value is a DENY.
 type Evidence struct {
-	SchemaVersion      string         `json:"schema_version"`
-	SubjectDigest      string         `json:"subject_digest"`
-	EvidenceDigest     string         `json:"evidence_digest,omitempty"`
-	Status             EvidenceStatus `json:"status,omitempty"`
-	Provider           string         `json:"provider"`
-	ProviderVersion    string         `json:"provider_version"`
-	CompletedAt        time.Time      `json:"completed_at"`
-	Complete           bool           `json:"complete"`
-	Passed             bool           `json:"passed"`
-	SignatureVerified  bool           `json:"signature_verified,omitempty"`
-	SignerIdentity     string         `json:"signer_identity,omitempty"`
-	ProvenanceVerified bool           `json:"provenance_verified,omitempty"`
-	Risk               string         `json:"risk"`
-	Capabilities       []string       `json:"capabilities"`
+	SchemaVersion string `json:"schema_version,omitempty"`
+	SubjectDigest string `json:"subject_digest"`
 
-	// Cryptographic Evidence Payloads (Required for Production Verification)
+	// SecurityEvidence is the signed skil SecurityEvidenceV1 envelope (payloadType application/vnd.skil.security-evidence.v1+json).
+	SecurityEvidence *attestation.DSSEEnvelope `json:"security_evidence,omitempty"`
+
+	// Claims (must equal the derived values when present; ignored otherwise). Only with policy.assurance.allow_unsigned_evidence (tests)
+	// are they the source of the values.
+	Provider        string     `json:"provider,omitempty"`
+	ProviderVersion string     `json:"provider_version,omitempty"`
+	CompletedAt     *time.Time `json:"completed_at,omitempty"`
+	Complete        *bool      `json:"complete,omitempty"`
+	Passed          *bool      `json:"passed,omitempty"`
+	Risk            string     `json:"risk,omitempty"`
+	Capabilities    []string   `json:"capabilities,omitempty"`
+
+	// Independent cryptographic evidence for the signature and provenance requirements of the policy.
 	DSSEEnvelope      *attestation.DSSEEnvelope      `json:"dsse_envelope,omitempty"`
 	SigstoreBundle    *attestation.SigstoreBundle    `json:"sigstore_bundle,omitempty"`
 	GitHubAttestation *attestation.GitHubAttestation `json:"github_attestation,omitempty"`
 }
 
-type ApprovalRecord struct {
-	ApprovalID    string    `json:"approval_id"`
-	SubjectDigest string    `json:"subject_digest"`
-	Environment   string    `json:"environment,omitempty"`
-	Capability    string    `json:"capability"`
-	ApprovedBy    string    `json:"approved_by"`
-	ApprovedAt    time.Time `json:"approved_at"`
-	ExpiresAt     time.Time `json:"expires_at,omitempty"`
-	PolicyDigest  string    `json:"policy_digest,omitempty"`
-	Signature     string    `json:"signature,omitempty"`
-}
+// Ptr returns a pointer to v (for the optional claim fields).
+func Ptr[T any](v T) *T { return &v }
 
 type EvaluationRequest struct {
-	Subject         ArtifactSubject  `json:"subject"`
-	Environment     string           `json:"environment"`
-	Evidence        Evidence         `json:"evidence"`
-	Approvals       []string         `json:"approvals,omitempty"`
-	ApprovalRecords []ApprovalRecord `json:"approval_records,omitempty"`
+	Subject     ArtifactSubject `json:"subject"`
+	Environment string          `json:"environment"`
+	Evidence    Evidence        `json:"evidence"`
+	// ApprovalRecords are signed approvals (DSSE, payloadType ApprovalPayloadType) by approver keys of the policy. There is no
+	// unsigned approval list: a string in the request never approves anything.
+	ApprovalRecords []attestation.DSSEEnvelope `json:"approval_records,omitempty"`
 }
 
 type EgressRule struct {
@@ -125,7 +121,13 @@ type Decision struct {
 	ExpiresAt      time.Time       `json:"expires_at"`
 	Issuer         string          `json:"issuer,omitempty"`
 	KeyID          string          `json:"key_id,omitempty"`
-	Signature      string          `json:"signature,omitempty"`
-	Reasons        []Reason        `json:"reasons"`
-	RuntimePolicy  *RuntimePolicy  `json:"runtime_policy,omitempty"`
+	// RequestedBy is the authenticated identity that asked for the decision (never taken from the request body).
+	RequestedBy string `json:"requested_by,omitempty"`
+	// EvidenceSource is "signed" (derived from verified signed evidence) or "unsigned-test" (policy.assurance.allow_unsigned_evidence).
+	EvidenceSource string `json:"evidence_source,omitempty"`
+	// SignedDecision is the Decision Contract v1 envelope (docs/DECISION_CONTRACT.md). Present only on ALLOW decisions made from signed
+	// evidence by a server that holds a decision key; this is what skrun verifies.
+	SignedDecision *attestation.DSSEEnvelope `json:"signed_decision,omitempty"`
+	Reasons        []Reason                  `json:"reasons"`
+	RuntimePolicy  *RuntimePolicy            `json:"runtime_policy,omitempty"`
 }

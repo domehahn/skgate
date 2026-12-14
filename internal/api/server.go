@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -30,7 +32,7 @@ func New(e admission.Evaluator, st store.Store, token string, production bool, l
 	}
 	authenticator := auth.NewAuthenticator(token, nil)
 	return &Server{
-		evaluator:     e.WithRevocations(st).WithQuarantines(st),
+		evaluator:     e.WithRevocations(st).WithQuarantines(st).WithProduction(production),
 		store:         st,
 		authenticator: authenticator,
 		production:    production,
@@ -87,51 +89,70 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/v1/quarantines", s.requireRole(auth.RoleSecurityReviewer, http.HandlerFunc(s.unquarantine)))
 
 	mux.Handle("GET /api/v1/decisions", s.requireRole(auth.RoleAuditor, http.HandlerFunc(s.getDecisions)))
+	// Revocation re-check for a consumer (skrun) that holds a signed decision: is it still valid right now?
+	mux.Handle("GET /api/v1/decisions/{id}/status", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.decisionStatus)))
 
 	return securityHeaders(mux)
 }
 
+type principalKey struct{}
+
+// principalFrom is the authenticated caller of the request; requireRole guarantees it is set on every handler it wraps.
+func principalFrom(r *http.Request) auth.Principal {
+	p, _ := r.Context().Value(principalKey{}).(auth.Principal)
+	return p
+}
+
+// requireRole authenticates every request in every mode: a request without credentials is a 401, there is no anonymous or development role.
 func (s *Server) requireRole(requiredRole auth.Role, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
-
 		if authHeader == "" {
-			if s.production {
-				writeErr(w, 503, "SKGATE-AUTH-NOT-CONFIGURED", "production mode requires authorization header")
-				return
-			}
-			// In dev non-production mode, default to admin
-			next.ServeHTTP(w, r)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="skgate"`)
+			writeErr(w, 401, "SKGATE-UNAUTHORIZED", "missing authorization header")
 			return
 		}
-
-		userRole, err := s.authenticator.Authenticate(authHeader)
+		if s.authenticator == nil {
+			writeErr(w, 503, "SKGATE-AUTH-NOT-CONFIGURED", "no authenticator configured")
+			return
+		}
+		principal, err := s.authenticator.AuthenticatePrincipal(authHeader)
 		if err != nil {
 			writeErr(w, 401, "SKGATE-UNAUTHORIZED", err.Error())
 			return
 		}
-
-		if !auth.HasPermission(userRole, requiredRole) {
-			writeErr(w, 403, "SKGATE-FORBIDDEN", fmt.Sprintf("role %s insufficient for required role %s", userRole, requiredRole))
+		if !auth.HasPermission(principal.Role, requiredRole) {
+			writeErr(w, 403, "SKGATE-FORBIDDEN", fmt.Sprintf("role %s insufficient for required role %s", principal.Role, requiredRole))
 			return
 		}
-
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
 	})
 }
 
-func (s *Server) evaluate(w http.ResponseWriter, r *http.Request) {
+// decodeStrict reads one JSON object, refusing unknown members (so a body that names revoked_by, promoted_by, ... is a 400, not a forgery)
+// and trailing data.
+func decodeStrict(w http.ResponseWriter, r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("unexpected data after the JSON object")
+	}
+	return nil
+}
 
+func (s *Server) evaluate(w http.ResponseWriter, r *http.Request) {
 	var req admission.EvaluationRequest
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeStrict(w, r, &req); err != nil {
 		writeErr(w, 400, "SKGATE-REQUEST-INVALID", err.Error())
 		return
 	}
 
-	decision := s.evaluator.Evaluate(req)
+	principal := principalFrom(r)
+	decision := s.evaluator.EvaluateAs(req, principal.Subject)
 	s.total.Add(1)
 	if decision.Decision != admission.Allow {
 		s.denied.Add(1)
@@ -144,25 +165,76 @@ func (s *Server) evaluate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.logger.Info("admission decision", "decision_id", decision.DecisionID, "decision", decision.Decision, "digest", decision.Subject.Digest, "environment", decision.Environment)
+	s.logger.Info("admission decision", "decision_id", decision.DecisionID, "decision", decision.Decision, "digest", decision.Subject.Digest, "environment", decision.Environment, "requested_by", principal.Subject)
 	writeJSON(w, 200, decision)
 }
 
+// decisionStatus answers whether a previously issued decision may still be acted on: unknown decisions, non-ALLOW decisions, expired decisions
+// and decisions whose artifact has been revoked or quarantined since are not valid. A store error is a 503, never "valid".
+func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	decs, err := s.store.GetDecisions()
+	if err != nil {
+		writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", err.Error())
+		return
+	}
+	now := s.evaluator.Now().UTC()
+	out := map[string]any{"decision_id": id, "valid": false, "checked_at": now.Format(time.RFC3339)}
+	for _, d := range decs {
+		if d.DecisionID != id {
+			continue
+		}
+		out["artifact_digest"], out["environment"], out["expires_at"] = d.Subject.Digest, d.Environment, d.ExpiresAt.UTC().Format(time.RFC3339)
+		switch {
+		case d.Decision != admission.Allow:
+			out["status"] = "not-allow"
+		case !now.Before(d.ExpiresAt):
+			out["status"] = "expired"
+		default:
+			revoked, rerr := s.store.IsRevoked(d.Subject.Digest, d.Environment)
+			quarantined, qerr := s.store.IsQuarantined(d.Subject.Digest, d.Environment)
+			switch {
+			case rerr != nil || qerr != nil:
+				writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation or quarantine status")
+				return
+			case revoked:
+				out["status"] = "revoked"
+			case quarantined:
+				out["status"] = "quarantined"
+			default:
+				out["status"], out["valid"] = "valid", true
+			}
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	out["status"] = "unknown"
+	writeJSON(w, 404, out)
+}
+
+type promotionRequest struct {
+	DecisionID  string `json:"decision_id"`
+	Digest      string `json:"digest"`
+	Environment string `json:"environment"`
+	Reason      string `json:"reason,omitempty"`
+}
+
 func (s *Server) promote(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var p store.Promotion
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+	var in promotionRequest
+	if err := decodeStrict(w, r, &in); err != nil {
 		writeErr(w, 400, "SKGATE-PROMOTION-INVALID", err.Error())
 		return
 	}
-	if p.DecisionID == "" || p.Digest == "" || p.Environment == "" {
+	if in.DecisionID == "" || in.Digest == "" || in.Environment == "" {
 		writeErr(w, 400, "SKGATE-PROMOTION-INVALID", "decision_id, digest, and environment are required")
 		return
 	}
+	p := store.Promotion{DecisionID: in.DecisionID, Digest: in.Digest, Environment: in.Environment, Reason: in.Reason, PromotedBy: principalFrom(r).Subject}
 	if err := s.store.Promote(p); err != nil {
 		writeErr(w, 500, "SKGATE-PROMOTION-FAILED", err.Error())
 		return
 	}
+	s.logger.Info("audit event", "action", "promote", "digest", p.Digest, "environment", p.Environment, "decision_id", p.DecisionID, "actor", p.PromotedBy)
 	writeJSON(w, 201, p)
 }
 
@@ -176,21 +248,30 @@ func (s *Server) getPromotions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, list)
 }
 
+type revocationRequest struct {
+	Digest      string     `json:"digest"`
+	Environment string     `json:"environment,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	IncidentID  string     `json:"incident_id,omitempty"`
+}
+
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var rev store.Revocation
-	if err := json.NewDecoder(r.Body).Decode(&rev); err != nil {
+	var in revocationRequest
+	if err := decodeStrict(w, r, &in); err != nil {
 		writeErr(w, 400, "SKGATE-REVOCATION-INVALID", err.Error())
 		return
 	}
-	if rev.Digest == "" {
+	if in.Digest == "" {
 		writeErr(w, 400, "SKGATE-REVOCATION-INVALID", "digest is required")
 		return
 	}
+	rev := store.Revocation{Digest: in.Digest, Environment: in.Environment, ExpiresAt: in.ExpiresAt, Reason: in.Reason, IncidentID: in.IncidentID, RevokedBy: principalFrom(r).Subject}
 	if err := s.store.Revoke(rev); err != nil {
 		writeErr(w, 500, "SKGATE-REVOCATION-FAILED", err.Error())
 		return
 	}
+	s.logger.Info("audit event", "action", "revoke", "digest", rev.Digest, "environment", rev.Environment, "actor", rev.RevokedBy)
 	writeJSON(w, 201, rev)
 }
 
@@ -204,22 +285,29 @@ func (s *Server) getRevocations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, list)
 }
 
+type quarantineRequest struct {
+	Digest      string `json:"digest"`
+	Environment string `json:"environment,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	IncidentID  string `json:"incident_id,omitempty"`
+}
+
 func (s *Server) quarantine(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var q store.Quarantine
-	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+	var in quarantineRequest
+	if err := decodeStrict(w, r, &in); err != nil {
 		writeErr(w, 400, "SKGATE-QUARANTINE-INVALID", err.Error())
 		return
 	}
-	if q.Digest == "" {
+	if in.Digest == "" {
 		writeErr(w, 400, "SKGATE-QUARANTINE-INVALID", "digest is required")
 		return
 	}
+	q := store.Quarantine{Digest: in.Digest, Environment: in.Environment, Reason: in.Reason, IncidentID: in.IncidentID, QuarantinedBy: principalFrom(r).Subject}
 	if err := s.store.Quarantine(q); err != nil {
 		writeErr(w, 500, "SKGATE-QUARANTINE-FAILED", err.Error())
 		return
 	}
-	s.logger.Info("audit event", "action", "quarantine", "digest", q.Digest, "environment", q.Environment, "incident_id", q.IncidentID)
+	s.logger.Info("audit event", "action", "quarantine", "digest", q.Digest, "environment", q.Environment, "incident_id", q.IncidentID, "actor", q.QuarantinedBy)
 	writeJSON(w, 201, q)
 }
 
@@ -243,7 +331,7 @@ func (s *Server) unquarantine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "SKGATE-UNQUARANTINE-FAILED", err.Error())
 		return
 	}
-	s.logger.Info("audit event", "action", "unquarantine", "target", id)
+	s.logger.Info("audit event", "action", "unquarantine", "target", id, "actor", principalFrom(r).Subject)
 	writeJSON(w, 200, map[string]string{"status": "unquarantined", "target": id})
 }
 

@@ -1,0 +1,38 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/domehahn/skil/internal/evidence"
+	"github.com/domehahn/skil/internal/signing"
+	"github.com/domehahn/skil/pkg/skil"
+)
+
+func main() {
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	scan := skil.ScanResult{Status: skil.StatusPass, Verdict: skil.VerdictClear, Completeness: skil.InspectionSummary{Completeness: 1.0}}
+	ev := evidence.NewSecurityEvidenceV1("sha256:b7b92570ee63c1fea10242e21163dab65030b2e9081a53fb63106cc29db3e31a", "compiled-skill", "demo", "1.0.0", scan, nil)
+	ev.IssuedAt = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	ev.ExpiresAt = ev.IssuedAt.Add(24 * time.Hour)
+	ev.EvidenceDigest = ev.ComputeEvidenceDigest()
+	env, err := ev.SignDSSE(priv, signing.KeyID(pub))
+	if err != nil {
+		panic(err)
+	}
+	b, _ := json.MarshalIndent(env, "", "  ")
+	_ = os.WriteFile(os.Args[1]+"/skil-security-evidence.json", b, 0o644)
+	der, _ := x509.MarshalPKIXPublicKey(pub)
+	_ = os.WriteFile(os.Args[1]+"/skil-security-evidence-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o644)
+	fmt.Println(signing.KeyID(pub), skil.Version)
+}

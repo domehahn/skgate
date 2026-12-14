@@ -204,7 +204,7 @@ components:
         decision_id: { type: string }
         digest: { type: string }
         environment: { type: string }
-        promoted_by: { type: string }
+        promoted_by: { type: string, readOnly: true, description: "set by the server from the authenticated caller; a request that sends it is a 400" }
         promoted_at: { type: string, format: date-time }
         reason: { type: string }
     Revocation:
@@ -215,7 +215,7 @@ components:
         id: { type: string }
         digest: { type: string }
         environment: { type: string }
-        revoked_by: { type: string }
+        revoked_by: { type: string, readOnly: true, description: "set by the server from the authenticated caller; a request that sends it is a 400" }
         revoked_at: { type: string, format: date-time }
         reason: { type: string }
     Quarantine:

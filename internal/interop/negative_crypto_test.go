@@ -2,19 +2,23 @@ package interop
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
-	"github.com/domehahn/skgate/internal/crypto/signing"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 	"github.com/domehahn/skgate/internal/trust"
@@ -62,6 +66,8 @@ func baseTestPolicy() policy.Policy {
 			Provider:        "skil",
 			MinimumVersion:  "0.6.0",
 			RequireComplete: true,
+			// The cases below probe signature and provenance handling with claims in the request; signed evidence is tested elsewhere.
+			AllowUnsignedEvidence: true,
 		},
 		Signatures: policy.SignaturePolicy{
 			Required:          true,
@@ -93,8 +99,8 @@ func TestUntrustedSigstoreCert(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 			SigstoreBundle:  bundle,
 			GitHubAttestation: &attestation.GitHubAttestation{
@@ -130,8 +136,8 @@ func TestExpiredSigstoreCert(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 			SigstoreBundle:  bundle,
 		},
@@ -165,8 +171,8 @@ func TestMismatchedSigstoreIdentity(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 			SigstoreBundle:  bundle,
 		},
@@ -191,8 +197,8 @@ func TestMismatchedGitHubAttestationSubject(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 			GitHubAttestation: &attestation.GitHubAttestation{
 				PredicateType: "https://slsa.dev/provenance/v1",
@@ -222,8 +228,8 @@ func TestUntrustedGitHubAttestationCert(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 			GitHubAttestation: &attestation.GitHubAttestation{
 				PredicateType: "https://slsa.dev/provenance/v1",
@@ -252,8 +258,8 @@ func TestMismatchedEvidenceSubjectDigest(t *testing.T) {
 			SubjectDigest:   "sha256:2222222222222222222222222222222222222222222222222222222222222222", // mismatch
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 		},
 	}
@@ -278,8 +284,8 @@ func TestStorageUnavailableRevocation(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 		},
 	}
@@ -304,8 +310,8 @@ func TestStorageUnavailableQuarantine(t *testing.T) {
 			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 			Provider:        "skil",
 			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
+			Complete:        admission.Ptr(true),
+			Passed:          admission.Ptr(true),
 			Risk:            "low",
 		},
 	}
@@ -378,55 +384,53 @@ func TestMismatchedEnvironmentPromotion(t *testing.T) {
 	}
 }
 
-// 11. Tampered Signed Decision
+// 11. Tampered Signed Decision (Decision Contract v1: Ed25519 over the raw payload bytes)
 func TestTamperedSignedDecision(t *testing.T) {
-	signer := signing.NewDecisionSigner([]byte("secret-key"), "skgate")
-	sig := signer.Sign("dec-1", "sha256:1111111111111111111111111111111111111111111111111111111111111111", "production", "ALLOW")
-
-	// Verify valid signature passes
-	if !signer.Verify("dec-1", "sha256:1111111111111111111111111111111111111111111111111111111111111111", "production", "ALLOW", sig) {
-		t.Fatal("expected valid signature verification to pass")
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	signer, err := contract.NewSigner(sk, "skgate")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Verify tampered outcome fails
-	if signer.Verify("dec-1", "sha256:1111111111111111111111111111111111111111111111111111111111111111", "production", "DENY", sig) {
-		t.Fatal("expected tampered outcome to fail signature verification")
+	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	env, err := signer.Sign(contract.Payload{DecisionID: "dec-1", Decision: "ALLOW", Environment: "production", ArtifactDigest: "sha256:1111111111111111111111111111111111111111111111111111111111111111", IssuedAt: time.Now().UTC().Format(time.RFC3339), ExpiresAt: exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := contract.Verify(env, signer.PublicKey(), time.Now()); err != nil {
+		t.Fatalf("valid decision rejected: %v", err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(env.Payload)
+	tampered := env
+	tampered.Payload = base64.StdEncoding.EncodeToString([]byte(strings.Replace(string(raw), "production", "staging0000", 1)))
+	if _, err := contract.Verify(tampered, signer.PublicKey(), time.Now()); err == nil {
+		t.Fatal("tampered decision payload verified")
 	}
 }
 
-// 12. Unapproved Capability with Expired Approval Record
-func TestUnapprovedCapabilityExpiredApprovalRecord(t *testing.T) {
+// 12. A string list of approvals does not exist any more, and an unsigned approval record is not an approval.
+func TestUnsignedApprovalsDoNotApprove(t *testing.T) {
 	pol := baseTestPolicy()
 	pol.Signatures.Required = false
 	pol.Provenance.Required = false
 	eval := admission.New(pol)
-
-	req := admission.EvaluationRequest{
+	var req admission.EvaluationRequest
+	body := `{"subject":{"name":"app","version":"1.0.0","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"environment":"production","evidence":{"subject_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","provider":"skil","provider_version":"0.6.0","complete":true,"passed":true,"risk":"low","capabilities":["admin_override"]},"approvals":["admin_override"]}`
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err == nil {
+		t.Fatal("the legacy approvals string list must not be accepted by the request schema")
+	}
+	req = admission.EvaluationRequest{
 		Subject:     admission.ArtifactSubject{Name: "app", Version: "1.0.0", Digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
 		Environment: "production",
 		Evidence: admission.Evidence{
-			SubjectDigest:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-			Provider:        "skil",
-			ProviderVersion: "0.6.0",
-			Complete:        true,
-			Passed:          true,
-			Risk:            "low",
-			Capabilities:    []string{"admin_override"}, // Requires approval!
+			SubjectDigest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+			Provider:      "skil", ProviderVersion: "0.6.0", Complete: admission.Ptr(true), Passed: admission.Ptr(true), Risk: "low",
+			Capabilities: []string{"admin_override"},
 		},
-		ApprovalRecords: []admission.ApprovalRecord{
-			{
-				ApprovalID:    "appr-999",
-				SubjectDigest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-				Capability:    "admin_override",
-				ApprovedBy:    "Security-Board",
-				ApprovedAt:    time.Now().Add(-48 * time.Hour),
-				ExpiresAt:     time.Now().Add(-24 * time.Hour), // Expired!
-			},
-		},
+		ApprovalRecords: []attestation.DSSEEnvelope{{PayloadType: admission.ApprovalPayloadType, Payload: "e30=", Signatures: []attestation.DSSESignature{{Sig: "AAAA"}}}},
 	}
-
-	dec := eval.Evaluate(req)
-	if dec.Decision != admission.ReviewRequired {
-		t.Fatalf("expected REVIEW_REQUIRED for expired approval record, got %s", dec.Decision)
+	if dec := eval.EvaluateAs(req, "jwt:alice"); dec.Decision != admission.ReviewRequired {
+		t.Fatalf("expected REVIEW_REQUIRED for an unsigned approval record, got %s", dec.Decision)
 	}
 }

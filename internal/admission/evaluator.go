@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
-	"github.com/domehahn/skgate/internal/crypto/signing"
 	"github.com/domehahn/skgate/internal/digest"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/semver"
@@ -37,7 +37,12 @@ type Evaluator struct {
 	Quarantines QuarantineChecker
 	Now         func() time.Time
 	Verifier    *attestation.Verifier
-	Signer      *signing.DecisionSigner
+	// Signer signs ALLOW decisions (Decision Contract v1). Without one decisions are unsigned and skrun cannot consume them.
+	Signer *contract.Signer
+	// Production refuses test-only policy switches and refuses to decide without a decision key.
+	Production bool
+	// DecisionTTL bounds the validity of a decision (default 24h); it never outlives the signed evidence it rests on.
+	DecisionTTL time.Duration
 }
 
 const inTotoPayloadType = "application/vnd.in-toto+json"
@@ -60,13 +65,26 @@ func (e Evaluator) WithQuarantines(qc QuarantineChecker) Evaluator {
 	return e
 }
 
-func (e Evaluator) WithSigner(s *signing.DecisionSigner) Evaluator {
+func (e Evaluator) WithSigner(s *contract.Signer) Evaluator {
 	e.Signer = s
 	return e
 }
 
-func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
-	now := e.Now().UTC()
+func (e Evaluator) WithProduction(p bool) Evaluator {
+	e.Production = p
+	return e
+}
+
+// Evaluate decides without a known requester (approvals can then never count).
+func (e Evaluator) Evaluate(req EvaluationRequest) Decision { return e.EvaluateAs(req, "") }
+
+// EvaluateAs decides for the authenticated requester. The requester comes from internal/auth, never from the request body.
+func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision {
+	now := e.Now().UTC().Truncate(time.Second)
+	ttl := e.DecisionTTL
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
 	d := Decision{
 		SchemaVersion: DecisionSchemaVersion,
 		DecisionID:    newID(),
@@ -75,8 +93,9 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 		PolicyName:    e.Policy.Name,
 		PolicyDigest:  policyDigest(e.Policy),
 		EvaluatedAt:   now,
-		ExpiresAt:     now.Add(24 * time.Hour),
+		ExpiresAt:     now.Add(ttl),
 		Decision:      Allow,
+		RequestedBy:   requester,
 	}
 	deny := func(code, msg string) { d.Decision = Deny; d.Reasons = append(d.Reasons, Reason{code, msg}) }
 	review := func(code, msg string) {
@@ -122,23 +141,56 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 	if !e.Policy.SupportsEnvironment(req.Environment) {
 		deny("SKGATE-ENVIRONMENT-DENIED", "policy does not apply to requested environment")
 	}
-	if req.Evidence.Provider != e.Policy.Assurance.Provider {
+	if e.Production && (e.Policy.Assurance.AllowUnsignedEvidence || e.Signer == nil) {
+		deny("SKGATE-PRODUCTION-CONFIG", "production requires signed evidence only and a decision signing key")
+	}
+
+	// Assurance facts: derived from signed evidence, never from the request body.
+	var a Assurance
+	switch {
+	case req.Evidence.SecurityEvidence != nil:
+		var code string
+		var derr error
+		a, code, derr = DeriveAssurance(e.Verifier, *req.Evidence.SecurityEvidence, e.Policy, req.Subject.Digest, now)
+		if derr != nil {
+			deny(code, derr.Error())
+		} else {
+			d.EvidenceSource = "signed"
+			d.EvidenceDigest = a.EvidenceDigest
+			if bad := claimMismatches(req.Evidence, a); len(bad) > 0 {
+				deny("SKGATE-CLAIM-MISMATCH", fmt.Sprintf("request claims differ from the signed evidence: %s", strings.Join(bad, ", ")))
+			}
+			if a.ExpiresAt.Before(d.ExpiresAt) {
+				d.ExpiresAt = a.ExpiresAt
+			}
+		}
+	case e.Policy.Assurance.AllowUnsignedEvidence && !e.Production:
+		a = unsignedAssurance(req.Evidence)
+		d.EvidenceSource = "unsigned-test"
+	default:
+		deny("SKGATE-EVIDENCE-UNSIGNED", "assurance evidence must be a signed skil security evidence envelope; request claims are not evidence")
+	}
+	if !a.Signed && d.EvidenceSource != "unsigned-test" {
+		// nothing derived: every assurance check below fails closed on the zero Assurance
+		a = Assurance{}
+	}
+	if a.Provider != e.Policy.Assurance.Provider {
 		deny("SKGATE-ASSURANCE-PROVIDER", "required assurance provider is missing")
 	}
 	minv, _ := semver.Parse(e.Policy.Assurance.MinimumVersion)
-	gotv, err := semver.Parse(req.Evidence.ProviderVersion)
+	gotv, err := semver.Parse(a.ProviderVersion)
 	if err != nil || semver.Compare(gotv, minv) < 0 {
 		reassess("SKGATE-ASSURANCE-VERSION", fmt.Sprintf("assurance provider must be >= %s", e.Policy.Assurance.MinimumVersion))
 	}
-	if e.Policy.Assurance.RequireComplete && !req.Evidence.Complete {
+	if e.Policy.Assurance.RequireComplete && !a.Complete {
 		deny("SKGATE-ASSURANCE-INCOMPLETE", "required assurance evidence is incomplete")
 	}
-	if !req.Evidence.Passed {
+	if !a.Passed {
 		deny("SKGATE-ASSURANCE-FAILED", "assurance evidence did not pass")
 	}
 	if e.Policy.Assurance.MaximumAge != "" {
 		maxAge, _ := time.ParseDuration(e.Policy.Assurance.MaximumAge)
-		if req.Evidence.CompletedAt.IsZero() || now.Sub(req.Evidence.CompletedAt) > maxAge {
+		if a.IssuedAt.IsZero() || now.Sub(a.IssuedAt) > maxAge {
 			reassess("SKGATE-ASSURANCE-STALE", "assurance evidence is older than policy allows")
 		}
 	}
@@ -182,29 +234,23 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 		}
 	}
 
-	if riskRank(req.Evidence.Risk) > riskRank(e.Policy.Risk.Maximum) {
-		deny("SKGATE-RISK-TOO-HIGH", fmt.Sprintf("risk %s exceeds maximum %s", req.Evidence.Risk, e.Policy.Risk.Maximum))
+	if riskRank(a.Risk) > riskRank(e.Policy.Risk.Maximum) {
+		deny("SKGATE-RISK-TOO-HIGH", fmt.Sprintf("risk %s exceeds maximum %s", a.Risk, e.Policy.Risk.Maximum))
 	}
-	for _, cap := range req.Evidence.Capabilities {
+	for _, cap := range a.Capabilities {
 		if slices.Contains(e.Policy.Capabilities.Deny, cap) {
 			deny("SKGATE-CAPABILITY-DENIED", "capability denied by policy: "+cap)
 		}
 		if slices.Contains(e.Policy.Capabilities.ApprovalRequired, cap) {
-			approved := slices.Contains(req.Approvals, cap)
-			if !approved {
-				for _, rec := range req.ApprovalRecords {
-					if rec.Capability == cap && rec.SubjectDigest == req.Subject.Digest {
-						if rec.Environment == "" || rec.Environment == req.Environment {
-							if rec.ExpiresAt.IsZero() || now.Before(rec.ExpiresAt) {
-								approved = true
-								break
-							}
-						}
-					}
+			approved := false
+			for _, rec := range req.ApprovalRecords {
+				if err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, cap, requester, now); err == nil {
+					approved = true
+					break
 				}
 			}
 			if !approved {
-				review("SKGATE-APPROVAL-REQUIRED", "approval required for capability: "+cap)
+				review("SKGATE-APPROVAL-REQUIRED", "a signed approval by a trusted approver is required for capability: "+cap)
 			}
 		}
 	}
@@ -216,7 +262,7 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 			Environment:     req.Environment,
 			PolicyDigest:    d.PolicyDigest,
 			IssuedAt:        now,
-			ExpiresAt:       now.Add(24 * time.Hour),
+			ExpiresAt:       d.ExpiresAt,
 			AllowedCommands: append([]string(nil), e.Policy.Runtime.AllowedCommands...),
 			Filesystem: FilesystemConstraints{
 				AllowWrite: e.Policy.Runtime.AllowWorkspaceWrite,
@@ -231,10 +277,37 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 			},
 		}
 	}
-	if e.Signer != nil {
-		d.Issuer = e.Signer.Issuer()
-		d.KeyID = e.Signer.KeyID()
-		d.Signature = e.Signer.Sign(d.DecisionID, d.Subject.Digest, d.Environment, d.Decision)
+	if d.Decision == Allow && a.Signed && e.Signer != nil {
+		env, err := e.Signer.Sign(contract.Payload{
+			DecisionID:     d.DecisionID,
+			Decision:       d.Decision,
+			Environment:    d.Environment,
+			ArtifactDigest: d.Subject.Digest,
+			PolicyName:     d.PolicyName,
+			PolicyDigest:   d.PolicyDigest,
+			EvidenceDigest: d.EvidenceDigest,
+			IssuedAt:       d.EvaluatedAt.Format(time.RFC3339),
+			ExpiresAt:      d.ExpiresAt.Format(time.RFC3339),
+			RuntimePolicy: contract.RuntimePolicy{
+				SchemaVersion:       contract.RuntimePolicySchema,
+				ArtifactDigest:      d.Subject.Digest,
+				AllowedCommands:     append([]string{}, e.Policy.Runtime.AllowedCommands...),
+				AllowedSecrets:      append([]string{}, e.Policy.Runtime.AllowedSecrets...),
+				AllowWorkspaceWrite: e.Policy.Runtime.AllowWorkspaceWrite,
+				AllowNetwork:        e.Policy.Runtime.AllowNetwork,
+				TimeoutSeconds:      e.Policy.Runtime.TimeoutSeconds,
+				MaxOutputBytes:      e.Policy.Runtime.MaxOutputBytes,
+			},
+		})
+		if err != nil {
+			d.Decision = Deny
+			d.RuntimePolicy = nil
+			d.Reasons = append(d.Reasons, Reason{"SKGATE-DECISION-SIGN-FAILED", err.Error()})
+		} else {
+			d.SignedDecision = &env
+			d.Issuer = e.Signer.Issuer()
+			d.KeyID = e.Signer.KeyID()
+		}
 	}
 	if len(d.Reasons) == 0 {
 		d.Reasons = []Reason{{Code: "SKGATE-ALLOW", Message: "all admission requirements satisfied"}}
