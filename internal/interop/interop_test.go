@@ -2,9 +2,15 @@ package interop
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +27,9 @@ import (
 // -> skpm (package manager) -> SkillForge (agent builder) -> skgate (admission check)
 // -> skpm -> skrun (execution environment)
 func TestToolchainLifecycleContractUnit(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	builderKey := attestation.TrustedKey{ID: "builder-1", Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}
 	pol := policy.Policy{
 		SchemaVersion: "1.0.0",
 		Name:          "enterprise-production-policy",
@@ -34,6 +43,7 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 		Signatures: policy.SignaturePolicy{
 			Required:          false,
 			TrustedIdentities: []string{"github.com/domehahn/skgate/.github/workflows/release.yml"},
+			TrustedKeys:       []attestation.TrustedKey{builderKey},
 		},
 		Capabilities: policy.CapabilityPolicy{
 			Deny:             []string{"unrestricted_network"},
@@ -80,14 +90,9 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 			Passed:          true,
 			Risk:            "low",
 			Capabilities:    []string{"filesystem_read"},
-			GitHubAttestation: &attestation.GitHubAttestation{
-				PredicateType: "https://slsa.dev/provenance/v1",
-				SubjectDigest: artifactDigest,
-				Repository:    "github.com/domehahn/skgate",
-			},
+			DSSEEnvelope:    dsseFor(priv, "builder-1", artifactDigest),
 		},
 	}
-	evalReqStage1.Evidence.GitHubAttestation.Builder.ID = "https://github.com/actions/runner"
 
 	body1, _ := json.Marshal(evalReqStage1)
 	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/evaluate", bytes.NewReader(body1))
@@ -203,4 +208,12 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 	if recUnquar.Code != http.StatusOK {
 		t.Fatalf("Unquarantine API failed with status %d: %s", recUnquar.Code, recUnquar.Body.String())
 	}
+}
+
+// dsseFor builds a provenance envelope the way skil does: an in-toto statement for the digest, Ed25519 over the DSSE PAE.
+func dsseFor(priv ed25519.PrivateKey, keyID, digest string) *attestation.DSSEEnvelope {
+	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"skill.tgz","digest":{"sha256":"` + strings.TrimPrefix(digest, "sha256:") + `"}}]}`)
+	const typ = "application/vnd.in-toto+json"
+	sig := ed25519.Sign(priv, attestation.PAE(typ, payload))
+	return &attestation.DSSEEnvelope{PayloadType: typ, Payload: base64.StdEncoding.EncodeToString(payload), Signatures: []attestation.DSSESignature{{KeyID: keyID, Sig: base64.StdEncoding.EncodeToString(sig)}}}
 }

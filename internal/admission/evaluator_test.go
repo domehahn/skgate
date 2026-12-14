@@ -104,22 +104,17 @@ func TestUnverifiedClientBooleanRejected(t *testing.T) {
 	}
 }
 
-func TestCryptographicGitHubAttestationAllowed(t *testing.T) {
+func TestGitHubAttestationWithoutAVerifiedCertificateIsNotProvenance(t *testing.T) {
 	now := time.Now()
 	p := basePolicy()
 	p.Provenance.Required = true
+	p.Provenance.TrustedBuilders = []string{"https://github.com/actions/runner"}
 	req := baseReq(now)
-	req.Evidence.GitHubAttestation = &attestation.GitHubAttestation{
-		PredicateType: "https://slsa.dev/provenance/v1",
-		SubjectDigest: req.Subject.Digest,
-		Repository:    "github.com/domehahn/skgate",
-	}
+	req.Evidence.GitHubAttestation = &attestation.GitHubAttestation{PredicateType: "https://slsa.dev/provenance/v1", SubjectDigest: req.Subject.Digest, Repository: "github.com/domehahn/skgate"}
 	req.Evidence.GitHubAttestation.Builder.ID = "https://github.com/actions/runner"
-
-	e := New(p)
-	d := e.Evaluate(req)
-	if d.Decision != Allow {
-		t.Fatalf("expected ALLOW for cryptographic attestation, got %s reasons=%v", d.Decision, d.Reasons)
+	d := New(p).Evaluate(req) // caller-supplied JSON only: no certificate, no trust root
+	if d.Decision == Allow {
+		t.Fatalf("self-asserted attestation admitted: %v", d.Reasons)
 	}
 }
 

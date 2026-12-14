@@ -165,7 +165,7 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 	// Provenance verification: Require real cryptographic attestation payloads inside trust boundary
 	if e.Policy.Provenance.Required {
 		if req.Evidence.GitHubAttestation != nil {
-			if err := e.Verifier.VerifyGitHubAttestation(*req.Evidence.GitHubAttestation, req.Subject.Digest); err != nil {
+			if err := e.Verifier.VerifyGitHubAttestation(*req.Evidence.GitHubAttestation, req.Subject.Digest, e.Policy.Provenance.TrustedBuilders); err != nil {
 				deny("SKGATE-PROVENANCE-INVALID", err.Error())
 			}
 		} else if req.Evidence.DSSEEnvelope != nil {
