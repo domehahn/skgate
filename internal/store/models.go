@@ -44,9 +44,13 @@ type BackupData struct {
 	Promotions    []Promotion          `json:"promotions"`
 	Revocations   []Revocation         `json:"revocations"`
 	Quarantines   []Quarantine         `json:"quarantines"`
+	// Authorizations and Consumptions MUST travel with every backup: restoring decisions without the consumption ledger would re-open used authorizations.
+	Authorizations []Authorization `json:"authorizations,omitempty"`
+	Consumptions   []Consumption   `json:"consumptions,omitempty"`
 }
 
 type Store interface {
+	AuthorizationStore
 	Ping() error
 
 	SaveDecision(d admission.Decision) error

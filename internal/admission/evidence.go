@@ -27,6 +27,7 @@ type SecurityEvidenceV1 struct {
 	ProviderVersion string `json:"provider_version"`
 	Subject         struct {
 		Digest string `json:"digest"`
+		Name   string `json:"name"`
 	} `json:"subject"`
 	Scan struct {
 		Status        string `json:"status"`
@@ -58,6 +59,7 @@ type Assurance struct {
 	Capabilities    []string
 	EvidenceDigest  string
 	SignerKeyID     string
+	SubjectName     string // signed subject name (empty when the evidence has none)
 	Signed          bool
 }
 
@@ -89,8 +91,9 @@ func RiskFromCounts(critical, high, medium int) string {
 //	provider, provider_version, issued_at (completed_at), expires_at = payload
 //
 // The subject digest of the payload must equal the requested subject digest; evidence past expires_at (or without one) is refused.
-func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p policy.Policy, subjectDigest string, now time.Time) (Assurance, string, error) {
-	res, err := v.VerifyDSSE(env, p.Signatures.TrustedKeys, SecurityEvidencePayloadType, p.Signatures.Threshold, now)
+func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p policy.Policy, subjectDigest, environment, tenant string, now time.Time) (Assurance, string, error) {
+	use := attestation.KeyUse{Purpose: attestation.PurposeEvidenceProvider, Environment: environment, Tenant: tenant}
+	res, err := v.VerifyDSSEFor(env, p.Signatures.TrustedKeys, use, SecurityEvidencePayloadType, p.Signatures.Threshold, now)
 	if err != nil {
 		return Assurance{}, "SKGATE-EVIDENCE-SIGNATURE-INVALID", err
 	}
@@ -103,6 +106,17 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 	}
 	if ev.SchemaVersion != securityEvidenceSchema {
 		return Assurance{}, "SKGATE-EVIDENCE-PAYLOAD-INVALID", fmt.Errorf("unsupported security evidence schema_version %q", ev.SchemaVersion)
+	}
+	// Namespace authority: the signed subject name decides which namespaces a signer may judge. Only keys that permit it count towards the threshold.
+	use.SubjectName = ev.Subject.Name
+	allowed := 0
+	for _, id := range res.KeyIDs {
+		if attestation.PermitsSubject(p.Signatures.TrustedKeys, id, use) {
+			allowed++
+		}
+	}
+	if allowed < max(p.Signatures.Threshold, 1) {
+		return Assurance{}, "SKGATE-EVIDENCE-SIGNER-SCOPE", fmt.Errorf("the signer is not authorised for artifact %q (key scope artifact_namespaces)", ev.Subject.Name)
 	}
 	if ev.Subject.Digest != subjectDigest {
 		return Assurance{}, "SKGATE-EVIDENCE-SUBJECT-MISMATCH", errors.New("signed evidence is about another artifact digest")
@@ -127,6 +141,7 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 		Risk:            RiskFromCounts(ev.Scan.CriticalCount, ev.Scan.HighCount, ev.Scan.MediumCount),
 		Capabilities:    caps,
 		EvidenceDigest:  ev.EvidenceDigest,
+		SubjectName:     ev.Subject.Name,
 		SignerKeyID:     res.KeyID,
 		Signed:          true,
 	}, "", nil

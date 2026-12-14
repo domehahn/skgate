@@ -44,11 +44,11 @@ func SignApproval(p ApprovalPayload, priv ed25519.PrivateKey, keyID string) (att
 
 // verifyApproval returns nil only for a signed approval that: verifies against policy.capabilities.approver_keys, names exactly this
 // digest, environment, capability and policy digest, is inside its validity window, and was not signed by the requester themself.
-func verifyApproval(v *attestation.Verifier, env attestation.DSSEEnvelope, p policy.Policy, policyDigest, subjectDigest, environment, capability, requester string, now time.Time) error {
+func verifyApproval(v *attestation.Verifier, env attestation.DSSEEnvelope, p policy.Policy, policyDigest, subjectDigest, environment, tenant, capability, requester string, now time.Time) error {
 	if requester == "" {
 		return errors.New("the requester is unknown, so separation of duties cannot be checked")
 	}
-	res, err := v.VerifyDSSE(env, p.Capabilities.ApproverKeys, ApprovalPayloadType, 1, now)
+	res, err := v.VerifyDSSEFor(env, p.ApproverSet(), attestation.KeyUse{Purpose: attestation.PurposeApprover, Environment: environment, Tenant: tenant}, ApprovalPayloadType, 1, now)
 	if err != nil {
 		return err
 	}

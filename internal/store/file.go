@@ -22,6 +22,9 @@ type FileStore struct {
 	promotions  string
 	revocations string
 	quarantines string
+	auths       string
+	consumes    string
+	lockPath    string
 }
 
 func NewFileStore(dataDir string) (*FileStore, error) {
@@ -34,7 +37,27 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 		promotions:  filepath.Join(dataDir, "promotions.ndjson"),
 		revocations: filepath.Join(dataDir, "revocations.ndjson"),
 		quarantines: filepath.Join(dataDir, "quarantines.ndjson"),
+		auths:       filepath.Join(dataDir, "authorizations.ndjson"),
+		consumes:    filepath.Join(dataDir, "consumptions.ndjson"),
+		lockPath:    filepath.Join(dataDir, ".store.lock"),
 	}, nil
+}
+
+// lockWrite serialises a read-modify-write section against every goroutine AND every process using this data directory (flock on .store.lock).
+// A failure to lock is returned, never ignored: the caller must refuse.
+func (fs *FileStore) lockWrite() (func(), error) {
+	fs.mu.Lock()
+	f, err := os.OpenFile(fs.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		fs.mu.Unlock()
+		return nil, fmt.Errorf("store lock: %w", err)
+	}
+	if err := flockFile(f, true); err != nil {
+		_ = f.Close()
+		fs.mu.Unlock()
+		return nil, fmt.Errorf("store lock: %w", err)
+	}
+	return func() { funlockFile(f); _ = f.Close(); fs.mu.Unlock() }, nil
 }
 
 func (fs *FileStore) Ping() error {
@@ -52,8 +75,11 @@ func (fs *FileStore) Ping() error {
 }
 
 func (fs *FileStore) SaveDecision(d admission.Decision) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	unlock, lerr := fs.lockWrite()
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	if d.DecisionID == "" {
 		return fmt.Errorf("decision has no decision_id")
 	}
@@ -76,8 +102,11 @@ func (fs *FileStore) GetDecisions() ([]admission.Decision, error) {
 }
 
 func (fs *FileStore) Promote(p Promotion) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	unlock, lerr := fs.lockWrite()
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 
 	if p.DecisionID == "" {
 		return fmt.Errorf("promotion requires a valid decision_id proving prior ALLOW admission decision")
@@ -163,8 +192,11 @@ func (fs *FileStore) GetPromotions(env string) ([]Promotion, error) {
 }
 
 func (fs *FileStore) Revoke(r Revocation) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	unlock, lerr := fs.lockWrite()
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	if r.ID == "" {
 		r.ID = newID("rev")
 	}
@@ -207,8 +239,11 @@ func (fs *FileStore) IsRevoked(digest, env string) (bool, error) {
 }
 
 func (fs *FileStore) Quarantine(q Quarantine) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	unlock, lerr := fs.lockWrite()
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	if q.ID == "" {
 		q.ID = newID("quar")
 	}
@@ -251,8 +286,11 @@ func (fs *FileStore) IsQuarantined(digest, env string) (bool, error) {
 }
 
 func (fs *FileStore) Unquarantine(id string) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	unlock, lerr := fs.lockWrite()
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	all, err := readNDJSON[Quarantine](fs.quarantines)
 	if err != nil {
 		return err
@@ -263,13 +301,7 @@ func (fs *FileStore) Unquarantine(id string) error {
 			remaining = append(remaining, q)
 		}
 	}
-	_ = os.Remove(fs.quarantines)
-	for _, q := range remaining {
-		if err := appendNDJSON(fs.quarantines, q); err != nil {
-			return err
-		}
-	}
-	return nil
+	return rewriteNDJSON(fs.quarantines, remaining)
 }
 
 func (fs *FileStore) Backup() ([]byte, error) {
@@ -293,20 +325,33 @@ func (fs *FileStore) Backup() ([]byte, error) {
 		return nil, fmt.Errorf("read quarantines for backup: %w", err)
 	}
 
+	auths, err := readNDJSON[Authorization](fs.auths)
+	if err != nil {
+		return nil, fmt.Errorf("read authorizations for backup: %w", err)
+	}
+	cons, err := readNDJSON[Consumption](fs.consumes)
+	if err != nil {
+		return nil, fmt.Errorf("read consumptions for backup: %w", err)
+	}
 	backup := BackupData{
-		SchemaVersion: "1.0.0",
-		ExportedAt:    time.Now().UTC(),
-		Decisions:     decs,
-		Promotions:    proms,
-		Revocations:   revs,
-		Quarantines:   quars,
+		SchemaVersion:  "1.0.0",
+		ExportedAt:     time.Now().UTC(),
+		Decisions:      decs,
+		Promotions:     proms,
+		Revocations:    revs,
+		Quarantines:    quars,
+		Authorizations: auths,
+		Consumptions:   cons,
 	}
 	return json.MarshalIndent(backup, "", "  ")
 }
 
 func (fs *FileStore) Restore(data []byte) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	unlock, lerr := fs.lockWrite()
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 
 	var backup BackupData
 	if err := json.Unmarshal(data, &backup); err != nil {
@@ -317,6 +362,18 @@ func (fs *FileStore) Restore(data []byte) error {
 	_ = os.Remove(fs.promotions)
 	_ = os.Remove(fs.revocations)
 	_ = os.Remove(fs.quarantines)
+	_ = os.Remove(fs.auths)
+	_ = os.Remove(fs.consumes)
+	for _, a := range backup.Authorizations {
+		if err := appendNDJSON(fs.auths, a); err != nil {
+			return err
+		}
+	}
+	for _, c := range backup.Consumptions {
+		if err := appendNDJSON(fs.consumes, c); err != nil {
+			return err
+		}
+	}
 
 	for _, d := range backup.Decisions {
 		if err := appendNDJSON(fs.decisions, d); err != nil {

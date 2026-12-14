@@ -94,5 +94,13 @@ func Key(t testing.TB, id string) (ed25519.PrivateKey, attestation.TrustedKey) {
 		t.Fatal(err)
 	}
 	der, _ := x509.MarshalPKIXPublicKey(pub)
-	return priv, attestation.TrustedKey{ID: id, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))}
+	return priv, attestation.TrustedKey{ID: id, Purpose: attestation.PurposeEvidenceProvider, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))}
+}
+
+// KeyFor is Key with an explicit purpose.
+func KeyFor(t testing.TB, id, purpose string) (ed25519.PrivateKey, attestation.TrustedKey) {
+	t.Helper()
+	priv, k := Key(t, id)
+	k.Purpose = purpose
+	return priv, k
 }

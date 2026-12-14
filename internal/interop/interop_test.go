@@ -45,7 +45,8 @@ func writeDecisionKey(t *testing.T) string {
 func TestToolchainLifecycleContractUnit(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
-	builderKey := attestation.TrustedKey{ID: "builder-1", Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}
+	builderKey := attestation.TrustedKey{ID: "builder-1", Purpose: attestation.PurposeBuilder, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}
+	evPriv, evKey := testutil.Key(t, "skil-1")
 	pol := policy.Policy{
 		SchemaVersion: "1.0.0",
 		Name:          "enterprise-production-policy",
@@ -59,7 +60,7 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 		Signatures: policy.SignaturePolicy{
 			Required:          false,
 			TrustedIdentities: []string{"github.com/domehahn/skgate/.github/workflows/release.yml"},
-			TrustedKeys:       []attestation.TrustedKey{builderKey},
+			TrustedKeys:       []attestation.TrustedKey{evKey, builderKey},
 		},
 		Capabilities: policy.CapabilityPolicy{
 			Deny:             []string{"unrestricted_network"},
@@ -104,7 +105,7 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 		Evidence: admission.Evidence{
 			SchemaVersion:    "1.0.0",
 			SubjectDigest:    artifactDigest,
-			SecurityEvidence: testutil.Sign(testutil.Clean(artifactDigest, now), priv, "builder-1"),
+			SecurityEvidence: testutil.Sign(testutil.Clean(artifactDigest, now), evPriv, "skil-1"),
 			DSSEEnvelope:     dsseFor(priv, "builder-1", artifactDigest),
 		},
 	}

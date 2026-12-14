@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -93,6 +94,105 @@ type TrustedKey struct {
 	// Key rotation: a key is only used inside [NotBefore, NotAfter] (RFC 3339, empty = unbounded). Both ends are checked against the verifier clock.
 	NotBefore string `json:"not_before,omitempty"`
 	NotAfter  string `json:"not_after,omitempty"`
+	// Purpose says what this key may vouch for. A valid signature proves who signed, not that the signer may judge the content: evidence is only
+	// accepted from "evidence-provider" keys, in-toto provenance/signature statements from "builder" keys, approvals from "approver" keys. A key
+	// has exactly one purpose and the same key material may not appear under two purposes (policy validation).
+	Purpose string `json:"purpose"`
+	// Scope optionally narrows where the key is authoritative (empty = everywhere, which a reviewer must consciously accept).
+	Scope *KeyScope `json:"scope,omitempty"`
+}
+
+// Key purposes.
+const (
+	PurposeEvidenceProvider = "evidence-provider"
+	PurposeBuilder          = "builder"
+	PurposeApprover         = "approver"
+)
+
+// ValidPurpose reports whether p is a known key purpose.
+func ValidPurpose(p string) bool {
+	return p == PurposeEvidenceProvider || p == PurposeBuilder || p == PurposeApprover
+}
+
+// KeyScope restricts a key to environments, tenants and artifact namespaces (a subject name equal to a namespace or below "<namespace>/").
+type KeyScope struct {
+	Environments       []string `json:"environments,omitempty"`
+	Tenants            []string `json:"tenants,omitempty"`
+	ArtifactNamespaces []string `json:"artifact_namespaces,omitempty"`
+}
+
+// KeyUse is what a key is being used for right now.
+type KeyUse struct {
+	Purpose     string
+	Environment string
+	Tenant      string
+	// SubjectName is only known after the payload is parsed; leave it empty for the pre-verification filter (namespaces are then not checked).
+	SubjectName string
+}
+
+func inList(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// permits reports whether the key may be used for u. checkNamespace=false skips the namespace test (done after the payload is parsed).
+func (k TrustedKey) permits(u KeyUse, checkNamespace bool) bool {
+	if u.Purpose == "" || k.Purpose != u.Purpose {
+		return false
+	}
+	if k.Scope == nil {
+		return true
+	}
+	if len(k.Scope.Environments) > 0 && !inList(k.Scope.Environments, u.Environment) {
+		return false
+	}
+	if len(k.Scope.Tenants) > 0 && !inList(k.Scope.Tenants, u.Tenant) {
+		return false
+	}
+	if checkNamespace && len(k.Scope.ArtifactNamespaces) > 0 {
+		for _, ns := range k.Scope.ArtifactNamespaces {
+			if u.SubjectName != "" && (u.SubjectName == ns || strings.HasPrefix(u.SubjectName, strings.TrimSuffix(ns, "/")+"/")) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// KeysFor returns the keys of trusted that may be used for u (namespace scope is checked only when u.SubjectName is set).
+func KeysFor(trusted []TrustedKey, u KeyUse) []TrustedKey {
+	var out []TrustedKey
+	for _, k := range trusted {
+		if k.permits(u, u.SubjectName != "") {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// PermitsSubject reports whether the trusted key with this id may speak for the signed subject name of u.
+func PermitsSubject(trusted []TrustedKey, keyID string, u KeyUse) bool {
+	for _, k := range trusted {
+		if k.ID == keyID {
+			return k.permits(u, true)
+		}
+	}
+	return false
+}
+
+// VerifyDSSEFor is the verification entry point for policy decisions: only keys whose purpose (and environment/tenant scope) fits u take part,
+// so a key trusted for one purpose can never satisfy another. The threshold counts only those keys.
+func (v *Verifier) VerifyDSSEFor(env DSSEEnvelope, trusted []TrustedKey, u KeyUse, expectPayloadType string, threshold int, now time.Time) (DSSEResult, error) {
+	keys := KeysFor(trusted, KeyUse{Purpose: u.Purpose, Environment: u.Environment, Tenant: u.Tenant})
+	if len(keys) == 0 {
+		return DSSEResult{}, fmt.Errorf("no trusted key with purpose %q is configured for this environment/tenant", u.Purpose)
+	}
+	return v.VerifyDSSE(env, keys, expectPayloadType, threshold, now)
 }
 
 func (k TrustedKey) activeAt(now time.Time) (bool, error) {
@@ -116,7 +216,9 @@ func (k TrustedKey) activeAt(now time.Time) (bool, error) {
 
 // DSSEResult is what a successful verification proves: this payload, of this type, was signed by this trusted key.
 type DSSEResult struct {
-	KeyID   string
+	KeyID string
+	// KeyIDs are all distinct trusted keys that verified (KeyID is the lowest of them).
+	KeyIDs  []string
 	Payload []byte
 }
 
@@ -232,12 +334,15 @@ func (v *Verifier) VerifyDSSE(env DSSEEnvelope, trusted []TrustedKey, expectPayl
 		return DSSEResult{}, fmt.Errorf("%d distinct trusted signature(s) verified, %d required", len(verified), threshold)
 	}
 	first := ""
+	var ids []string
 	for _, id := range verified {
+		ids = append(ids, id)
 		if first == "" || id < first {
 			first = id
 		}
 	}
-	return DSSEResult{KeyID: first, Payload: payload}, nil
+	sort.Strings(ids)
+	return DSSEResult{KeyID: first, KeyIDs: ids, Payload: payload}, nil
 }
 
 // StatementSubjectDigest checks that a verified in-toto statement is about exactly this artifact digest ("sha256:<hex>" or "<hex>").

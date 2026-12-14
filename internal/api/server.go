@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/domehahn/skgate/internal/admission"
 	"github.com/domehahn/skgate/internal/auth"
+	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/store"
 )
 
@@ -90,7 +93,12 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/v1/decisions", s.requireRole(auth.RoleAuditor, http.HandlerFunc(s.getDecisions)))
 	// Revocation re-check for a consumer (skrun) that holds a signed decision: is it still valid right now?
-	mux.Handle("GET /api/v1/decisions/{id}/status", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.decisionStatus)))
+	mux.Handle("GET /api/v1/decisions/{id}/status", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.decisionStatus)))
+
+	// Execution authorizations: the admission decision above is reusable and authorizes NO execution; a run needs one of these, consumed once.
+	mux.Handle("POST /api/v1/execution-authorizations", s.requireRole(auth.RoleAuthorizer, http.HandlerFunc(s.issueAuthorization)))
+	mux.Handle("POST /api/v1/execution-authorizations/{id}/consume", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.consumeAuthorization)))
+	mux.Handle("POST /api/v1/execution-authorizations/{id}/complete", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.completeAuthorization)))
 
 	return securityHeaders(mux)
 }
@@ -171,25 +179,35 @@ func (s *Server) evaluate(w http.ResponseWriter, r *http.Request) {
 
 // decisionStatus answers whether a previously issued decision may still be acted on: unknown decisions, non-ALLOW decisions, expired decisions
 // and decisions whose artifact has been revoked or quarantined since are not valid. A store error is a 503, never "valid".
+// The answer is signed with the decision key (payload type application/vnd.skgate.status.v1+json) and bound to the decision id, to the nonce the
+// caller supplied (?nonce=, at least 16 characters, so an old answer cannot be replayed for a new question) and to its issue time; a verifier
+// also enforces contract.StatusFreshness. The unsigned fields next to signed_status are for humans only.
 func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	decs, err := s.store.GetDecisions()
+	id, nonce := r.PathValue("id"), r.URL.Query().Get("nonce")
+	if len(nonce) < 16 || len(nonce) > 128 {
+		writeErr(w, 400, "SKGATE-STATUS-NONCE", "nonce (16-128 characters) is required: the status answer is bound to it")
+		return
+	}
+	if s.evaluator.Signer == nil {
+		writeErr(w, 503, "SKGATE-NO-DECISION-KEY", "no decision key configured: skgate cannot sign status answers")
+		return
+	}
+	d, found, err := s.store.GetDecision(id)
 	if err != nil {
 		writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", err.Error())
 		return
 	}
-	now := s.evaluator.Now().UTC()
-	out := map[string]any{"decision_id": id, "valid": false, "checked_at": now.Format(time.RFC3339)}
-	for _, d := range decs {
-		if d.DecisionID != id {
-			continue
-		}
-		out["artifact_digest"], out["environment"], out["expires_at"] = d.Subject.Digest, d.Environment, d.ExpiresAt.UTC().Format(time.RFC3339)
+	now := s.evaluator.Now().UTC().Truncate(time.Second)
+	st := contract.StatusPayload{DecisionID: id, Nonce: nonce, IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(contract.StatusFreshness).Format(time.RFC3339), Status: "unknown"}
+	code := 404
+	if found {
+		st.ArtifactDigest, st.Environment = d.Subject.Digest, d.Environment
+		code = 200
 		switch {
 		case d.Decision != admission.Allow:
-			out["status"] = "not-allow"
+			st.Status = "not-allow"
 		case !now.Before(d.ExpiresAt):
-			out["status"] = "expired"
+			st.Status = "expired"
 		default:
 			revoked, rerr := s.store.IsRevoked(d.Subject.Digest, d.Environment)
 			quarantined, qerr := s.store.IsQuarantined(d.Subject.Digest, d.Environment)
@@ -198,18 +216,20 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation or quarantine status")
 				return
 			case revoked:
-				out["status"] = "revoked"
+				st.Status = "revoked"
 			case quarantined:
-				out["status"] = "quarantined"
+				st.Status = "quarantined"
 			default:
-				out["status"], out["valid"] = "valid", true
+				st.Status, st.Valid = "valid", true
 			}
 		}
-		writeJSON(w, 200, out)
+	}
+	env, err := s.evaluator.Signer.SignStatus(st)
+	if err != nil {
+		writeErr(w, 500, "SKGATE-STATUS-SIGN-FAILED", err.Error())
 		return
 	}
-	out["status"] = "unknown"
-	writeJSON(w, 404, out)
+	writeJSON(w, code, map[string]any{"decision_id": id, "status": st.Status, "valid": st.Valid, "checked_at": st.IssuedAt, "signed_status": env})
 }
 
 type promotionRequest struct {
@@ -370,4 +390,12 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 		"status":    strconv.Itoa(status),
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic("skgate: no randomness: " + err.Error()) // an unguessable id cannot be produced: refuse to continue
+	}
+	return hex.EncodeToString(b)
 }

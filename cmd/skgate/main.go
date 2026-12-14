@@ -9,6 +9,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -92,21 +94,69 @@ func usage() error {
 
 func runPolicy(args []string) error {
 	if len(args) == 0 || args[0] != "validate" {
-		return errors.New("usage: skgate policy validate --policy <file>")
+		return errors.New("usage: skgate policy validate (--policy <file> | --dir <directory>)")
 	}
 	fs := flag.NewFlagSet("policy validate", flag.ContinueOnError)
 	path := fs.String("policy", "", "policy JSON file")
+	dir := fs.String("dir", "", "validate every skgate policy file below this directory (inventory for upgrades, see docs/MIGRATION.md)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *path == "" {
-		return errors.New("--policy is required")
+	if (*path == "") == (*dir == "") {
+		return errors.New("exactly one of --policy and --dir is required")
 	}
-	p, err := policy.Load(*path)
+	if *path != "" {
+		p, err := policy.Load(*path)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("policy %q valid (schema %s)\n", p.Name, p.SchemaVersion)
+		return nil
+	}
+	return validateDir(*dir, os.Stdout)
+}
+
+// validateDir validates every JSON file below dir that looks like a skgate policy (schema_version, environments and assurance members) and
+// reports one line per file. It returns an error when any of them is invalid, so it can gate a pipeline.
+func validateDir(dir string, out io.Writer) error {
+	found, bad := 0, 0
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if n := d.Name(); n == ".git" || n == "node_modules" || n == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".json") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		var probe map[string]json.RawMessage
+		if json.Unmarshal(raw, &probe) != nil || probe["schema_version"] == nil || probe["environments"] == nil || probe["assurance"] == nil {
+			return nil // not a skgate policy
+		}
+		found++
+		if _, err := policy.Load(path); err != nil {
+			bad++
+			fmt.Fprintf(out, "INVALID %s: %v\n", path, err)
+			return nil
+		}
+		fmt.Fprintf(out, "ok      %s\n", path)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("policy %q valid (schema %s)\n", p.Name, p.SchemaVersion)
+	fmt.Fprintf(out, "%d policy file(s) found, %d invalid\n", found, bad)
+	if bad > 0 {
+		return fmt.Errorf("%d policy file(s) must be upgraded (docs/MIGRATION.md)", bad)
+	}
 	return nil
 }
 
@@ -706,10 +756,28 @@ func runServe(args []string) error {
 		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex())
 	}
 	srvAPI := api.New(ev, st, token, *prod, logger)
-	if *issuer != "" || *audience != "" {
-		authenticator := auth.NewAuthenticator(token, nil).WithIssuer(*issuer).WithAudience(*audience)
-		srvAPI.WithAuthenticator(authenticator)
+	// SKGATE_API_TOKEN is the admin token. The runtime (skrun) and the authorization issuer get their own, narrower tokens: a runner can only
+	// consume authorizations and read signed status answers; an authorizer can only issue authorizations.
+	authenticator := auth.NewAuthenticator(token, nil).WithIssuer(*issuer).WithAudience(*audience)
+	seenTokens := map[string]string{token: "SKGATE_API_TOKEN"}
+	for _, t := range []struct {
+		env  string
+		role auth.Role
+	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}} {
+		v := os.Getenv(t.env)
+		if v == "" {
+			continue
+		}
+		if len(v) < minTokenLength {
+			return fmt.Errorf("%s must be at least %d characters", t.env, minTokenLength)
+		}
+		if other, dup := seenTokens[v]; dup {
+			return fmt.Errorf("%s must differ from %s: roles are separated by distinct credentials", t.env, other)
+		}
+		seenTokens[v] = t.env
+		authenticator.RegisterAPIToken(v, t.role)
 	}
+	srvAPI.WithAuthenticator(authenticator)
 
 	srv := &http.Server{
 		Addr:              *addr,

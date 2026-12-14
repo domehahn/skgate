@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	_ "github.com/lib/pq" // the postgres driver; without it sql.Open("postgres") fails at runtime
 )
 
 func NewStore(engine string, dataDir string, dsn string) (Store, error) {

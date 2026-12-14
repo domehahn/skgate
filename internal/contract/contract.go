@@ -49,6 +49,7 @@ type Payload struct {
 	DecisionID     string        `json:"decision_id"`
 	Decision       string        `json:"decision"`
 	Environment    string        `json:"environment"`
+	Tenant         string        `json:"tenant,omitempty"`
 	Audience       string        `json:"audience"`
 	ArtifactDigest string        `json:"artifact_digest"`
 	PolicyName     string        `json:"policy_name"`

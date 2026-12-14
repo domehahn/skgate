@@ -120,40 +120,8 @@ func (p Policy) Validate() error {
 	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
 		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
 	}
-	seen := map[string]bool{}
-	for _, k := range p.Signatures.TrustedKeys {
-		if k.ID == "" || seen[k.ID] {
-			return fmt.Errorf("signatures.trusted_keys: key ids must be non-empty and unique")
-		}
-		seen[k.ID] = true
-		if k.Algorithm != attestation.AlgEd25519 && k.Algorithm != attestation.AlgECDSAP256 {
-			return fmt.Errorf("signatures.trusted_keys[%s]: unsupported algorithm %q", k.ID, k.Algorithm)
-		}
-	}
-	if !p.Assurance.AllowUnsignedEvidence && len(p.Signatures.TrustedKeys) == 0 {
-		return fmt.Errorf("signatures.trusted_keys is required: assurance evidence is only accepted as signed skil evidence")
-	}
-	evidenceKeys := map[string]bool{}
-	for _, k := range p.Signatures.TrustedKeys {
-		m, err := k.Material()
-		if err != nil {
-			return fmt.Errorf("signatures.trusted_keys[%s]: %w", k.ID, err)
-		}
-		evidenceKeys[string(m)] = true
-	}
-	approverIDs := map[string]bool{}
-	for _, k := range p.Capabilities.ApproverKeys {
-		if k.ID == "" || approverIDs[k.ID] {
-			return fmt.Errorf("capabilities.approver_keys: key ids must be non-empty and unique")
-		}
-		approverIDs[k.ID] = true
-		m, err := k.Material()
-		if err != nil {
-			return fmt.Errorf("capabilities.approver_keys[%s]: %w", k.ID, err)
-		}
-		if evidenceKeys[string(m)] {
-			return fmt.Errorf("capabilities.approver_keys[%s] is also an evidence key: separation of duties requires distinct keys", k.ID)
-		}
+	if err := p.validateKeys(); err != nil {
+		return err
 	}
 	if p.Runtime.TimeoutSeconds <= 0 {
 		return fmt.Errorf("runtime.timeout_seconds must be > 0")
@@ -176,3 +144,95 @@ func (p Policy) ValidateProduction() error {
 }
 
 func (p Policy) SupportsEnvironment(env string) bool { return slices.Contains(p.Environments, env) }
+
+// ApproverSet is every key allowed to sign approvals: capabilities.approver_keys (always purpose approver) and trusted_keys with purpose approver.
+func (p Policy) ApproverSet() []attestation.TrustedKey {
+	var out []attestation.TrustedKey
+	for _, k := range p.Capabilities.ApproverKeys {
+		k.Purpose = attestation.PurposeApprover
+		out = append(out, k)
+	}
+	for _, k := range p.Signatures.TrustedKeys {
+		if k.Purpose == attestation.PurposeApprover {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// validateKeys enforces the key authority model: every trusted key has exactly one known purpose, ids and key material are unique across all
+// key lists (one key, one purpose, one role), scopes only name environments the policy serves, and signed evidence needs an evidence-provider.
+func (p Policy) validateKeys() error {
+	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
+		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
+	}
+	ids := map[string]bool{}
+	material := map[string]string{}
+	check := func(where string, k attestation.TrustedKey, implicit string) error {
+		if k.ID == "" || ids[k.ID] {
+			return fmt.Errorf("%s: key ids must be non-empty and unique across signatures.trusted_keys and capabilities.approver_keys (%q)", where, k.ID)
+		}
+		ids[k.ID] = true
+		purpose := k.Purpose
+		if implicit != "" {
+			if purpose != "" && purpose != implicit {
+				return fmt.Errorf("%s[%s]: purpose must be %q here, got %q", where, k.ID, implicit, purpose)
+			}
+			purpose = implicit
+		}
+		if purpose == "" {
+			return fmt.Errorf("%s[%s]: missing \"purpose\" (one of %s, %s, %s): a valid signature does not by itself entitle a key to judge evidence; see docs/MIGRATION.md",
+				where, k.ID, attestation.PurposeEvidenceProvider, attestation.PurposeBuilder, attestation.PurposeApprover)
+		}
+		if !attestation.ValidPurpose(purpose) {
+			return fmt.Errorf("%s[%s]: unknown purpose %q", where, k.ID, purpose)
+		}
+		if k.Algorithm != attestation.AlgEd25519 && k.Algorithm != attestation.AlgECDSAP256 {
+			return fmt.Errorf("%s[%s]: unsupported algorithm %q", where, k.ID, k.Algorithm)
+		}
+		m, err := k.Material()
+		if err != nil {
+			return fmt.Errorf("%s[%s]: %w", where, k.ID, err)
+		}
+		if prev, dup := material[string(m)]; dup {
+			return fmt.Errorf("%s[%s]: the same key material is already listed as %s: one key may hold one purpose only (separation of duties)", where, k.ID, prev)
+		}
+		material[string(m)] = where + "[" + k.ID + "] (" + purpose + ")"
+		if k.Scope != nil {
+			if len(k.Scope.Environments)+len(k.Scope.Tenants)+len(k.Scope.ArtifactNamespaces) == 0 {
+				return fmt.Errorf("%s[%s]: scope is present but empty; omit it for an unscoped key", where, k.ID)
+			}
+			for _, e := range k.Scope.Environments {
+				if !p.SupportsEnvironment(e) {
+					return fmt.Errorf("%s[%s]: scope names environment %q which the policy does not serve", where, k.ID, e)
+				}
+			}
+			for _, l := range [][]string{k.Scope.Tenants, k.Scope.ArtifactNamespaces} {
+				for _, v := range l {
+					if strings.TrimSpace(v) == "" {
+						return fmt.Errorf("%s[%s]: scope contains an empty entry", where, k.ID)
+					}
+				}
+			}
+		}
+		return nil
+	}
+	evidence := 0
+	for _, k := range p.Signatures.TrustedKeys {
+		if err := check("signatures.trusted_keys", k, ""); err != nil {
+			return err
+		}
+		if k.Purpose == attestation.PurposeEvidenceProvider {
+			evidence++
+		}
+	}
+	for _, k := range p.Capabilities.ApproverKeys {
+		if err := check("capabilities.approver_keys", k, attestation.PurposeApprover); err != nil {
+			return err
+		}
+	}
+	if !p.Assurance.AllowUnsignedEvidence && evidence == 0 {
+		return fmt.Errorf("signatures.trusted_keys needs at least one key with purpose %q: assurance evidence is only accepted as signed skil evidence from an evidence provider", attestation.PurposeEvidenceProvider)
+	}
+	return nil
+}

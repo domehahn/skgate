@@ -23,6 +23,10 @@ const (
 	RolePromoter         Role = "promoter"
 	RoleAuditor          Role = "auditor"
 	RoleViewer           Role = "viewer"
+	// RoleAuthorizer may issue execution authorizations (POST /api/v1/execution-authorizations); it cannot evaluate, revoke or promote.
+	RoleAuthorizer Role = "authorizer"
+	// RoleRunner is the runtime (skrun): it may consume authorizations and read signed status answers, nothing else.
+	RoleRunner Role = "runner"
 )
 
 type JWTHeader struct {

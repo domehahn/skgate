@@ -32,12 +32,13 @@ func TestSignedEvidenceNeedsTrustedKeys(t *testing.T) {
 
 func TestApproverKeysMustDifferFromEvidenceKeys(t *testing.T) {
 	p, k := basePolicy(t)
-	_, ap := testutil.Key(t, "approver")
+	_, ap := testutil.KeyFor(t, "approver", attestation.PurposeApprover)
 	p.Capabilities.ApproverKeys = []attestation.TrustedKey{ap}
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	same := k
+	same.Purpose = attestation.PurposeApprover
 	same.ID = "approver-same"
 	p.Capabilities.ApproverKeys = []attestation.TrustedKey{same}
 	if p.Validate() == nil {

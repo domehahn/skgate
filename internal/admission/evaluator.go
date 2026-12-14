@@ -90,6 +90,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		DecisionID:    newID(),
 		Subject:       req.Subject,
 		Environment:   req.Environment,
+		Tenant:        req.Tenant,
 		PolicyName:    e.Policy.Name,
 		PolicyDigest:  policyDigest(e.Policy),
 		EvaluatedAt:   now,
@@ -151,11 +152,14 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	case req.Evidence.SecurityEvidence != nil:
 		var code string
 		var derr error
-		a, code, derr = DeriveAssurance(e.Verifier, *req.Evidence.SecurityEvidence, e.Policy, req.Subject.Digest, now)
+		a, code, derr = DeriveAssurance(e.Verifier, *req.Evidence.SecurityEvidence, e.Policy, req.Subject.Digest, req.Environment, req.Tenant, now)
 		if derr != nil {
 			deny(code, derr.Error())
 		} else {
 			d.EvidenceSource = "signed"
+			if a.SubjectName != "" && a.SubjectName != req.Subject.Name {
+				deny("SKGATE-EVIDENCE-SUBJECT-MISMATCH", "the signed evidence names another artifact than the request")
+			}
 			d.EvidenceDigest = a.EvidenceDigest
 			if bad := claimMismatches(req.Evidence, a); len(bad) > 0 {
 				deny("SKGATE-CLAIM-MISMATCH", fmt.Sprintf("request claims differ from the signed evidence: %s", strings.Join(bad, ", ")))
@@ -201,8 +205,8 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			if err := e.Verifier.VerifySigstore(*req.Evidence.SigstoreBundle, req.Subject.Digest, e.Policy.Signatures.TrustedIdentities); err != nil {
 				deny("SKGATE-SIGSTORE-INVALID", err.Error())
 			}
-		} else if req.Evidence.DSSEEnvelope != nil && len(e.Policy.Signatures.TrustedKeys) > 0 {
-			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType, e.Policy.Signatures.Threshold, now)
+		} else if req.Evidence.DSSEEnvelope != nil {
+			res, err := e.Verifier.VerifyDSSEFor(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, attestation.KeyUse{Purpose: attestation.PurposeBuilder, Environment: req.Environment, Tenant: req.Tenant}, inTotoPayloadType, e.Policy.Signatures.Threshold, now)
 			if err == nil {
 				err = attestation.StatementSubjectDigest(res.Payload, req.Subject.Digest) // a valid signature for another artifact is not evidence for this one
 			}
@@ -222,7 +226,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			}
 		} else if req.Evidence.DSSEEnvelope != nil {
 			// DSSE in-toto provenance: signed by a trusted key, of the in-toto type, about exactly this artifact. A payloadType alone proves nothing.
-			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType, e.Policy.Signatures.Threshold, now)
+			res, err := e.Verifier.VerifyDSSEFor(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, attestation.KeyUse{Purpose: attestation.PurposeBuilder, Environment: req.Environment, Tenant: req.Tenant}, inTotoPayloadType, e.Policy.Signatures.Threshold, now)
 			if err == nil {
 				err = attestation.StatementSubjectDigest(res.Payload, req.Subject.Digest)
 			}
@@ -244,7 +248,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		if slices.Contains(e.Policy.Capabilities.ApprovalRequired, cap) {
 			approved := false
 			for _, rec := range req.ApprovalRecords {
-				if err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, cap, requester, now); err == nil {
+				if err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, cap, requester, now); err == nil {
 					approved = true
 					break
 				}
@@ -282,6 +286,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			DecisionID:     d.DecisionID,
 			Decision:       d.Decision,
 			Environment:    d.Environment,
+			Tenant:         d.Tenant,
 			ArtifactDigest: d.Subject.Digest,
 			PolicyName:     d.PolicyName,
 			PolicyDigest:   d.PolicyDigest,
@@ -337,6 +342,9 @@ func newID() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+// PolicyDigest is the digest a decision records for the policy it was made under.
+func PolicyDigest(p policy.Policy) string { return policyDigest(p) }
 
 func policyDigest(p policy.Policy) string {
 	b, _ := json.Marshal(p)

@@ -35,7 +35,7 @@ func newServer(t *testing.T, production bool) (*Server, ed25519.PrivateKey, *con
 		Assurance:     policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true},
 		Signatures:    policy.SignaturePolicy{TrustedKeys: []attestation.TrustedKey{key}},
 		Risk:          policy.RiskPolicy{Maximum: "low"},
-		Runtime:       policy.RuntimePolicy{TimeoutSeconds: 1, MaxOutputBytes: 1},
+		Runtime:       policy.RuntimePolicy{AllowedCommands: []string{"git", "go"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
 	}
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	keyFile := filepath.Join(t.TempDir(), "k")
@@ -167,7 +167,7 @@ func TestSignedAllowDecisionAndStatusEndpoint(t *testing.T) {
 	}
 
 	status := func() (int, map[string]any) {
-		rr := do(s, "GET", "/api/v1/decisions/"+dec.DecisionID+"/status", "admin-token-0123456789", nil)
+		rr := do(s, "GET", "/api/v1/decisions/"+dec.DecisionID+"/status?nonce=0123456789abcdef", "admin-token-0123456789", nil)
 		var m map[string]any
 		_ = json.Unmarshal(rr.Body.Bytes(), &m)
 		return rr.Code, m
@@ -175,7 +175,7 @@ func TestSignedAllowDecisionAndStatusEndpoint(t *testing.T) {
 	if code, m := status(); code != 200 || m["valid"] != true {
 		t.Fatalf("fresh decision: %d %v", code, m)
 	}
-	if rr := do(s, "GET", "/api/v1/decisions/nope/status", "admin-token-0123456789", nil); rr.Code != 404 {
+	if rr := do(s, "GET", "/api/v1/decisions/nope/status?nonce=0123456789abcdef", "admin-token-0123456789", nil); rr.Code != 404 {
 		t.Fatalf("unknown decision: %d", rr.Code)
 	}
 	do(s, "POST", "/api/v1/revocations", "admin-token-0123456789", map[string]any{"digest": digestA, "environment": "prod"})

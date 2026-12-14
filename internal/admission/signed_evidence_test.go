@@ -23,17 +23,16 @@ const subj = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 var t0 = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 type fixture struct {
-	pol      policy.Policy
-	evPriv   ed25519.PrivateKey
-	apPriv   ed25519.PrivateKey
-	signer   *contract.Signer
-	evaluate func(req EvaluationRequest, requester string) Decision
+	pol    policy.Policy
+	evPriv ed25519.PrivateKey
+	apPriv ed25519.PrivateKey
+	signer *contract.Signer
 }
 
 func newFixture(t *testing.T) fixture {
 	t.Helper()
 	evPriv, evKey := testutil.Key(t, "evidence-key")
-	apPriv, apKey := testutil.Key(t, "alice")
+	apPriv, apKey := testutil.KeyFor(t, "alice", attestation.PurposeApprover)
 	p := basePolicy()
 	p.Assurance.AllowUnsignedEvidence = false
 	p.Signatures.TrustedKeys = []attestation.TrustedKey{evKey}
@@ -51,12 +50,14 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	fx := fixture{pol: p, evPriv: evPriv, apPriv: apPriv, signer: signer}
-	fx.evaluate = func(req EvaluationRequest, requester string) Decision {
-		e := New(fx.pol).WithSigner(signer)
-		e.Now = func() time.Time { return t0.Add(time.Minute) }
-		return e.EvaluateAs(req, requester)
-	}
 	return fx
+}
+
+// evaluate always uses the CURRENT fx.pol, so tests can change the policy after newFixture.
+func (fx fixture) evaluate(req EvaluationRequest, requester string) Decision {
+	e := New(fx.pol).WithSigner(fx.signer)
+	e.Now = func() time.Time { return t0.Add(time.Minute) }
+	return e.EvaluateAs(req, requester)
 }
 
 func (fx fixture) req(ev testutil.Evidence) EvaluationRequest {
@@ -318,7 +319,7 @@ func TestRealSkilEvidenceEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	pem, _ := os.ReadFile("testdata/skil-security-evidence-key.pem")
-	key := attestation.TrustedKey{ID: env.Signatures[0].KeyID, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem)}
+	key := attestation.TrustedKey{ID: env.Signatures[0].KeyID, Purpose: attestation.PurposeEvidenceProvider, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem)}
 	p := basePolicy()
 	p.Assurance.AllowUnsignedEvidence = false
 	p.Assurance.MinimumVersion = "0.1.0" // skil.Version of the pinned skil that produced the fixture
@@ -329,7 +330,7 @@ func TestRealSkilEvidenceEnvelope(t *testing.T) {
 	}
 	digest := "sha256:b7b92570ee63c1fea10242e21163dab65030b2e9081a53fb63106cc29db3e31a"
 	now := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
-	a, code, err := DeriveAssurance(attestation.NewVerifier(), env, p, digest, now)
+	a, code, err := DeriveAssurance(attestation.NewVerifier(), env, p, digest, "production", "", now)
 	if err != nil {
 		t.Fatalf("%s %v", code, err)
 	}

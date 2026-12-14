@@ -56,7 +56,9 @@ func Ptr[T any](v T) *T { return &v }
 type EvaluationRequest struct {
 	Subject     ArtifactSubject `json:"subject"`
 	Environment string          `json:"environment"`
-	Evidence    Evidence        `json:"evidence"`
+	// Tenant is asserted by the authenticated requester (never by the artifact or its evidence). It scopes key authority and is signed into the decision.
+	Tenant   string   `json:"tenant,omitempty"`
+	Evidence Evidence `json:"evidence"`
 	// ApprovalRecords are signed approvals (DSSE, payloadType ApprovalPayloadType) by approver keys of the policy. There is no
 	// unsigned approval list: a string in the request never approves anything.
 	ApprovalRecords []attestation.DSSEEnvelope `json:"approval_records,omitempty"`
@@ -114,6 +116,7 @@ type Decision struct {
 	Decision       string          `json:"decision"`
 	Subject        ArtifactSubject `json:"subject"`
 	Environment    string          `json:"environment"`
+	Tenant         string          `json:"tenant,omitempty"`
 	PolicyName     string          `json:"policy_name"`
 	PolicyDigest   string          `json:"policy_digest"`
 	EvidenceDigest string          `json:"evidence_digest,omitempty"`
