@@ -40,6 +40,8 @@ type Evaluator struct {
 	Signer      *signing.DecisionSigner
 }
 
+const inTotoPayloadType = "application/vnd.in-toto+json"
+
 func New(p policy.Policy) Evaluator {
 	return Evaluator{
 		Policy:   p,
@@ -147,8 +149,12 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 			if err := e.Verifier.VerifySigstore(*req.Evidence.SigstoreBundle, req.Subject.Digest, e.Policy.Signatures.TrustedIdentities); err != nil {
 				deny("SKGATE-SIGSTORE-INVALID", err.Error())
 			}
-		} else if req.Evidence.DSSEEnvelope != nil && len(e.Policy.Signatures.TrustedIdentities) > 0 {
-			if err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedIdentities[0]); err != nil {
+		} else if req.Evidence.DSSEEnvelope != nil && len(e.Policy.Signatures.TrustedKeys) > 0 {
+			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType)
+			if err == nil {
+				err = attestation.StatementSubjectDigest(res.Payload, req.Subject.Digest) // a valid signature for another artifact is not evidence for this one
+			}
+			if err != nil {
 				deny("SKGATE-DSSE-INVALID", err.Error())
 			}
 		} else {
@@ -163,9 +169,13 @@ func (e Evaluator) Evaluate(req EvaluationRequest) Decision {
 				deny("SKGATE-PROVENANCE-INVALID", err.Error())
 			}
 		} else if req.Evidence.DSSEEnvelope != nil {
-			// DSSE in-toto provenance statement payload
-			if req.Evidence.DSSEEnvelope.PayloadType != "application/vnd.in-toto+json" {
-				deny("SKGATE-PROVENANCE-INVALID", "dsse envelope payloadType must be application/vnd.in-toto+json")
+			// DSSE in-toto provenance: signed by a trusted key, of the in-toto type, about exactly this artifact. A payloadType alone proves nothing.
+			res, err := e.Verifier.VerifyDSSE(*req.Evidence.DSSEEnvelope, e.Policy.Signatures.TrustedKeys, inTotoPayloadType)
+			if err == nil {
+				err = attestation.StatementSubjectDigest(res.Payload, req.Subject.Digest)
+			}
+			if err != nil {
+				deny("SKGATE-PROVENANCE-INVALID", err.Error())
 			}
 		} else {
 			deny("SKGATE-PROVENANCE-UNVERIFIED", "provenance verification requires valid cryptographic attestation payload (GitHubAttestation or DSSEEnvelope)")

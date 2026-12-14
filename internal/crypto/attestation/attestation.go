@@ -4,11 +4,13 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -74,40 +76,139 @@ func (v *Verifier) WithTrustRoots(tr *trust.TrustRoots) *Verifier {
 	return v
 }
 
-// VerifyDSSE verifies a Dead Simple Signing Envelope against a PEM-encoded public key.
-// According to the DSSE spec, the signed pre-image is:
-// "DSSEv1 " + len(payloadType) + " " + payloadType + " " + len(payload) + " " + payload
-func (v *Verifier) VerifyDSSE(env DSSEEnvelope, publicKeyPEM string) error {
-	if len(env.Signatures) == 0 {
-		return errors.New("dsse envelope contains no signatures")
+// Algorithms a trusted DSSE key may declare. The algorithm is taken from the trusted key in the policy, never from the envelope,
+// and it must match the type of the PEM key (no algorithm confusion, no fallback between schemes).
+const (
+	AlgEd25519   = "ed25519"           // Ed25519 over the PAE bytes themselves (RFC 8032: the algorithm hashes internally; no pre-hash)
+	AlgECDSAP256 = "ecdsa-p256-sha256" // ECDSA P-256, signature ASN.1 DER, over SHA-256(PAE)
+)
+
+// TrustedKey is one reviewed DSSE verification key of the policy.
+type TrustedKey struct {
+	ID           string `json:"id"`
+	Algorithm    string `json:"algorithm"`
+	PublicKeyPEM string `json:"public_key_pem"`
+}
+
+// DSSEResult is what a successful verification proves: this payload, of this type, was signed by this trusted key.
+type DSSEResult struct {
+	KeyID   string
+	Payload []byte
+}
+
+const maxDSSESignatures = 16
+
+// PAE is the DSSE pre-authentication encoding of https://github.com/secure-systems-lab/dsse/blob/master/protocol.md:
+// "DSSEv1" SP LEN(type) SP type SP LEN(body) SP body, lengths in bytes, decimal, no leading zeros.
+func PAE(payloadType string, payload []byte) []byte {
+	head := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
+	return append([]byte(head), payload...)
+}
+
+func decodeBase64(s string) ([]byte, error) {
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
 	}
-	payloadBytes, err := base64.StdEncoding.DecodeString(env.Payload)
+	return base64.URLEncoding.DecodeString(s) // the DSSE spec allows both alphabets; nothing else (no hex, no raw text)
+}
+
+func parseTrustedKey(k TrustedKey) (crypto.PublicKey, error) {
+	pub, err := parsePublicKeyPEM(k.PublicKeyPEM)
 	if err != nil {
-		// Fall back to raw string payload if not base64
-		payloadBytes = []byte(env.Payload)
+		return nil, fmt.Errorf("trusted key %q: %w", k.ID, err)
 	}
+	switch k.Algorithm {
+	case AlgEd25519:
+		if pk, ok := pub.(ed25519.PublicKey); ok {
+			return pk, nil
+		}
+	case AlgECDSAP256:
+		if pk, ok := pub.(*ecdsa.PublicKey); ok && pk.Curve == elliptic.P256() {
+			return pk, nil
+		}
+	default:
+		return nil, fmt.Errorf("trusted key %q: unsupported DSSE algorithm %q", k.ID, k.Algorithm)
+	}
+	return nil, fmt.Errorf("trusted key %q: the PEM key does not match the declared algorithm %q", k.ID, k.Algorithm)
+}
 
-	preimage := fmt.Sprintf("DSSEv1 %d %s %d %s", len(env.PayloadType), env.PayloadType, len(payloadBytes), string(payloadBytes))
-	digestSum := sha256.Sum256([]byte(preimage))
+func verifyPAE(alg string, pub crypto.PublicKey, pae, sig []byte) bool {
+	switch alg {
+	case AlgEd25519:
+		pk := pub.(ed25519.PublicKey)
+		return len(sig) == ed25519.SignatureSize && ed25519.Verify(pk, pae, sig)
+	case AlgECDSAP256:
+		h := sha256.Sum256(pae)
+		return ecdsa.VerifyASN1(pub.(*ecdsa.PublicKey), h[:], sig)
+	}
+	return false
+}
 
-	pubKey, err := parsePublicKeyPEM(publicKeyPEM)
+// VerifyDSSE verifies a DSSE envelope strictly according to the protocol: the signature is checked over PAE(payloadType, payload) with
+// the scheme of a TRUSTED key; the payload type must be exactly the expected one. A signature whose keyid names another trusted key is not
+// tried against this one. The result carries the verified payload so the caller can bind it to the artifact.
+func (v *Verifier) VerifyDSSE(env DSSEEnvelope, trusted []TrustedKey, expectPayloadType string) (DSSEResult, error) {
+	if expectPayloadType == "" || env.PayloadType != expectPayloadType {
+		return DSSEResult{}, fmt.Errorf("dsse payloadType %q is not the expected %q", env.PayloadType, expectPayloadType)
+	}
+	if len(env.Signatures) == 0 || len(env.Signatures) > maxDSSESignatures {
+		return DSSEResult{}, errors.New("dsse envelope must contain between 1 and 16 signatures")
+	}
+	if len(trusted) == 0 {
+		return DSSEResult{}, errors.New("no trusted dsse keys are configured")
+	}
+	payload, err := decodeBase64(env.Payload)
 	if err != nil {
-		return fmt.Errorf("parse public key: %w", err)
+		return DSSEResult{}, errors.New("dsse payload is not base64")
 	}
-
-	for _, sigEntry := range env.Signatures {
-		sigBytes, err := base64.StdEncoding.DecodeString(sigEntry.Sig)
+	pae := PAE(env.PayloadType, payload)
+	keys := make([]crypto.PublicKey, len(trusted))
+	for i, k := range trusted {
+		if keys[i], err = parseTrustedKey(k); err != nil {
+			return DSSEResult{}, err
+		}
+	}
+	for _, se := range env.Signatures {
+		sig, err := decodeBase64(se.Sig)
 		if err != nil {
-			sigBytes, err = hex.DecodeString(sigEntry.Sig)
-			if err != nil {
-				sigBytes = []byte(sigEntry.Sig)
+			continue // an undecodable signature never verifies; there is no raw/hex fallback
+		}
+		for i, k := range trusted {
+			if se.KeyID != "" && se.KeyID != k.ID {
+				continue
+			}
+			if verifyPAE(k.Algorithm, keys[i], pae, sig) {
+				return DSSEResult{KeyID: k.ID, Payload: payload}, nil
 			}
 		}
-		if verifySignature(pubKey, digestSum[:], sigBytes) == nil {
-			return nil // Verified successfully
+	}
+	return DSSEResult{}, errors.New("none of the dsse envelope signatures verified under a trusted key")
+}
+
+// StatementSubjectDigest checks that a verified in-toto statement is about exactly this artifact digest ("sha256:<hex>" or "<hex>").
+func StatementSubjectDigest(payload []byte, artifactDigest string) error {
+	var st struct {
+		Type    string `json:"_type"`
+		Subject []struct {
+			Digest map[string]string `json:"digest"`
+		} `json:"subject"`
+	}
+	if err := json.Unmarshal(payload, &st); err != nil {
+		return fmt.Errorf("in-toto statement is not valid JSON: %w", err)
+	}
+	if !strings.HasPrefix(st.Type, "https://in-toto.io/Statement/") {
+		return fmt.Errorf("payload is not an in-toto statement (_type %q)", st.Type)
+	}
+	want := strings.ToLower(strings.TrimPrefix(artifactDigest, "sha256:"))
+	if len(want) != 64 {
+		return errors.New("artifact digest is not a sha256 digest")
+	}
+	for _, sub := range st.Subject {
+		if strings.ToLower(sub.Digest["sha256"]) == want {
+			return nil
 		}
 	}
-	return errors.New("none of the dsse envelope signatures matched the public key")
+	return errors.New("signed statement does not name this artifact digest")
 }
 
 // VerifySigstore verifies a Sigstore bundle signature over the given artifact digest against a public key or certificate.
