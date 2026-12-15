@@ -211,13 +211,15 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			deny("SKGATE-EVALUATION-UNBOUND", "a verified evaluation counts only together with valid signed evidence that carries the tree digest")
 		default:
 			res, code, derr := DeriveEvaluation(e.Verifier, *req.Evidence.VerifiedEvaluation, e.Policy, req.Subject.Digest, a.TreeDigest, a.SubjectName, req.Environment, req.Tenant, now)
+			// a mismatch between the evidence and the record is a denial of its own; the verdict the record derives is still reported next to it
+			if derr == nil && a.SemanticallyChecked && a.EvaluationCheck != res.Check {
+				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evidence states its evaluation check as "+a.EvaluationCheck+" but the verified evaluation derives "+res.Check)
+			} else if derr == nil && a.SemanticallyChecked && res.Check == EvaluationExecuted && a.EvaluationResultDigest != res.RecordDigest {
+				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evaluation check of the evidence is not about this verified evaluation (record digest differs)")
+			}
 			switch {
 			case derr != nil:
 				deny(code, derr.Error())
-			case derr == nil && a.SemanticallyChecked && a.EvaluationCheck != res.Check:
-				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evidence states its evaluation check as "+a.EvaluationCheck+" but the verified evaluation derives "+res.Check)
-			case derr == nil && a.SemanticallyChecked && res.Check == EvaluationExecuted && a.EvaluationResultDigest != res.RecordDigest:
-				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evaluation check of the evidence is not about this verified evaluation (record digest differs)")
 			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment):
 				deny("SKGATE-EVALUATION-REVOKED", "the verified evaluation or the key that signed it has been revoked")
 			case derr == nil && res.Bridge != NativeEvaluationBridge:
