@@ -224,9 +224,20 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil {
-		if d, found, derr := s.store.GetDecision(a.DecisionID); derr == nil && found {
-			if er, eerr := s.evidenceRevoked(d); eerr != nil || er {
-				writeErr(w, 403, "SKGATE-EVIDENCE-REVOKED", "the evidence this decision rests on, or the key that signed it, has been revoked (or cannot be checked)")
+		d, found, derr := s.store.GetDecision(a.DecisionID)
+		if derr != nil {
+			writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", "cannot read the decision behind the authorization")
+			return
+		}
+		if found {
+			er, eerr := s.evidenceRevoked(d)
+			if eerr != nil {
+				// the ledger cannot answer: nothing is consumed and the caller may retry (503), it is not a verdict
+				writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation status of the evidence or its key")
+				return
+			}
+			if er {
+				writeErr(w, 403, "SKGATE-EVIDENCE-REVOKED", "the evidence this decision rests on, or the key that signed it, has been revoked")
 				return
 			}
 		}
