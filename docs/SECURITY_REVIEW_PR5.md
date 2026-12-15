@@ -56,7 +56,13 @@ Severity: **H** = an attacker (or a mistake) can obtain an execution or an admis
 
 ## What was not verified
 
-* The real skil evidence CLI (issue #130 not implemented when this review ended).
+* The real skil evidence CLI (skil PR #131, `ca3655c`) was exercised for admission only: `internal/admission/real_skil_pipeline_test.go` pins
+  evidence produced by `skil evidence emit`. Findings from that run, all fail-closed, none fixed here: (a) the skil subject is the SHA-256 of the
+  **package** (`.tgz`), while skrun binds the digest of the **artifact directory** (`artifact.DigestDirectory`); the two never match, so a real
+  skil-evidenced package cannot be run by skrun until a mapping (unpack-and-digest in skpm/ADP, or one digest definition) exists; (b) skgate derives
+  `passed` only from `verdict == CLEAR`, and skil reports `REVIEW` for a package with one low finding, so that package is DENY (`SKGATE-ASSURANCE-FAILED`);
+  (c) without OSV, YARA and an evaluation result skil honestly emits `complete=false`. The end-to-end run in skrun therefore still uses its fixture
+  evidence (`SKRUN_E2E_EVIDENCE_CMD` takes the real CLI as soon as (a) is resolved).
 * Linux bubblewrap on a real Linux host (no Linux host was available; the Linux backend is unchanged and only its unit tests ran).
 * PostgreSQL behaviour under multiple server processes against one database was exercised with goroutines sharing one pool and with re-opened
   stores, not with several skgate processes.
