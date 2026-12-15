@@ -28,7 +28,7 @@ skgate verifies DSSE envelopes (https://github.com/secure-systems-lab/dsse/blob/
   "required": true,
   "trusted_identities": ["trusted-ci"],          // Sigstore identities, unchanged
   "trusted_keys": [                               // DSSE keys, reviewed
-    {"id": "sha256:167b…", "algorithm": "ed25519", "public_key_pem": "-----BEGIN PUBLIC KEY-----\n…"}
+    {"id": "sha256:167b…", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": "-----BEGIN PUBLIC KEY-----\n…"}
   ]
 }
 ```
@@ -42,7 +42,8 @@ longer interpreted as a PEM key.
 * A signature created by a tool that signed `SHA-256(PAE)` with Ed25519 is not DSSE-conformant and is rejected. Re-attest it with a conformant signer.
   There is deliberately no legacy mode; if one is ever needed it has to be a separately versioned and reviewed policy schema.
 * Policies with `signatures.required=true` that relied on `trusted_identities[0]` being a PEM key must move that key to `trusted_keys` with its algorithm.
-* Policies with `provenance.required=true` that accepted DSSE provenance must now provide `trusted_keys`.
+* Policies with `provenance.required=true` that accepted DSSE provenance must now provide `trusted_keys` with purpose `builder`.
+* Every `trusted_keys` entry needs a `purpose`; see `docs/MIGRATION.md`.
 
 ## Test vectors
 

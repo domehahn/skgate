@@ -756,26 +756,9 @@ func runServe(args []string) error {
 		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex())
 	}
 	srvAPI := api.New(ev, st, token, *prod, logger)
-	// SKGATE_API_TOKEN is the admin token. The runtime (skrun) and the authorization issuer get their own, narrower tokens: a runner can only
-	// consume authorizations and read signed status answers; an authorizer can only issue authorizations.
-	authenticator := auth.NewAuthenticator(token, nil).WithIssuer(*issuer).WithAudience(*audience)
-	seenTokens := map[string]string{token: "SKGATE_API_TOKEN"}
-	for _, t := range []struct {
-		env  string
-		role auth.Role
-	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}} {
-		v := os.Getenv(t.env)
-		if v == "" {
-			continue
-		}
-		if len(v) < minTokenLength {
-			return fmt.Errorf("%s must be at least %d characters", t.env, minTokenLength)
-		}
-		if other, dup := seenTokens[v]; dup {
-			return fmt.Errorf("%s must differ from %s: roles are separated by distinct credentials", t.env, other)
-		}
-		seenTokens[v] = t.env
-		authenticator.RegisterAPIToken(v, t.role)
+	authenticator, err := buildAuthenticator(token, *issuer, *audience, os.Getenv)
+	if err != nil {
+		return err
 	}
 	srvAPI.WithAuthenticator(authenticator)
 
@@ -817,4 +800,30 @@ func getEnvOrDefault(key, fallback string) string {
 // Kept local to avoid leaking context setup throughout CLI code.
 func contextWithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), d)
+}
+
+// buildAuthenticator wires the admin token plus the narrower runtime tokens. SKGATE_API_TOKEN is the admin token. The runtime (skrun) and the
+// authorization issuer get their own tokens: a runner can only consume authorizations and read signed status answers; an authorizer can only
+// issue authorizations. All tokens must be long enough and distinct, otherwise the separation of roles would be fiction.
+func buildAuthenticator(adminToken, issuer, audience string, getenv func(string) string) (*auth.Authenticator, error) {
+	authenticator := auth.NewAuthenticator(adminToken, nil).WithIssuer(issuer).WithAudience(audience)
+	seen := map[string]string{adminToken: "SKGATE_API_TOKEN"}
+	for _, t := range []struct {
+		env  string
+		role auth.Role
+	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}} {
+		v := getenv(t.env)
+		if v == "" {
+			continue
+		}
+		if len(v) < minTokenLength {
+			return nil, fmt.Errorf("%s must be at least %d characters", t.env, minTokenLength)
+		}
+		if other, dup := seen[v]; dup {
+			return nil, fmt.Errorf("%s must differ from %s: roles are separated by distinct credentials", t.env, other)
+		}
+		seen[v] = t.env
+		authenticator.RegisterAPIToken(v, t.role)
+	}
+	return authenticator, nil
 }

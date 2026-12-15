@@ -233,32 +233,36 @@ func TestOneAuthorizationPerRun(t *testing.T) {
 // Of N parallel consumers with distinct attempt ids and max_uses=K, exactly K win.
 func TestParallelConsumersOnlyMaxUsesWin(t *testing.T) {
 	eachBackend(t, func(t *testing.T, st Store, _ func() Store) {
-		const goroutines, maxUses = 24, 3
-		_, _, _ = st.SaveAuthorization(newAuth("a1", "run-1", maxUses, time.Now().Add(time.Hour)))
-		var wins, exhausted, other atomic.Int32
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		for i := 0; i < goroutines; i++ {
-			wg.Add(1)
-			go func(i int) {
-				defer wg.Done()
-				<-start
-				_, err := st.ConsumeAuthorization(in("a1", "run-1", fmt.Sprintf("attempt-%016d", i)))
-				switch {
-				case err == nil:
-					wins.Add(1)
-				case errors.Is(err, ErrAuthorizationExhausted):
-					exhausted.Add(1)
-				default:
-					other.Add(1)
-					t.Errorf("unexpected: %v", err)
-				}
-			}(i)
-		}
-		close(start)
-		wg.Wait()
-		if wins.Load() != maxUses || exhausted.Load() != goroutines-maxUses || other.Load() != 0 {
-			t.Fatalf("wins=%d exhausted=%d other=%d, want %d winners", wins.Load(), exhausted.Load(), other.Load(), maxUses)
+		// Many short rounds: the first rounds warm the connection pool, the later ones really overlap in the database.
+		const rounds, goroutines, maxUses = 25, 24, 3
+		for r := 0; r < rounds; r++ {
+			id, run := fmt.Sprintf("a%d", r), fmt.Sprintf("run-%d", r)
+			_, _, _ = st.SaveAuthorization(newAuth(id, run, maxUses, time.Now().Add(time.Hour)))
+			var wins, exhausted, other atomic.Int32
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i := 0; i < goroutines; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					<-start
+					_, err := st.ConsumeAuthorization(in(id, run, fmt.Sprintf("attempt-%d-%013d", r, i)))
+					switch {
+					case err == nil:
+						wins.Add(1)
+					case errors.Is(err, ErrAuthorizationExhausted):
+						exhausted.Add(1)
+					default:
+						other.Add(1)
+						t.Errorf("round %d: unexpected: %v", r, err)
+					}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			if wins.Load() != maxUses || exhausted.Load() != goroutines-maxUses || other.Load() != 0 {
+				t.Fatalf("round %d: wins=%d exhausted=%d other=%d, want %d winners", r, wins.Load(), exhausted.Load(), other.Load(), maxUses)
+			}
 		}
 	})
 }

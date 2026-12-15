@@ -4,8 +4,8 @@
 
 The request body is **not** a source of `passed`, `complete`, `risk`, `capabilities`, `provider`, `provider_version` or `completed_at`.
 `evidence.security_evidence` must be a DSSE envelope with `payloadType` `application/vnd.skil.security-evidence.v1+json` (skil
-`SecurityEvidenceV1`), Ed25519 over the PAE, verified with `attestation.VerifyDSSE` against `signatures.trusted_keys` (threshold
-`signatures.threshold`). Everything is then derived from the signed payload:
+`SecurityEvidenceV1`), Ed25519 over the PAE, verified with `attestation.VerifyDSSEFor` against the `signatures.trusted_keys` whose purpose is `evidence-provider` and whose scope admits the
+environment, tenant and signed subject name (threshold `signatures.threshold`, counting only such keys). Everything is then derived from the signed payload:
 
 | fact | derivation |
 |---|---|
@@ -34,8 +34,8 @@ commit 944c32c) with the generator saved next to it.
 
 ## Approvals
 
-An approval is a DSSE envelope (`application/vnd.skgate.approval.v1+json`) signed by a key in `capabilities.approver_keys`, which must be disjoint
-from `signatures.trusted_keys` (policy validation enforces this). Payload: `approval_id`, `subject_digest`, `environment` (required),
+An approval is a DSSE envelope (`application/vnd.skgate.approval.v1+json`) signed by a key with purpose `approver` (`capabilities.approver_keys`, or `trusted_keys` entries with that purpose), whose key material may not
+appear under any other purpose (policy validation enforces this). Payload: `approval_id`, `subject_digest`, `environment` (required),
 `capability`, `policy_digest` (the digest skgate reports as `policy_digest`), `approved_at`, `expires_at` (required). It counts only if every
 binding matches, it is unexpired, and the approver (the id of the approver key that signed) is **not** the authenticated requester. For this to
 be enforceable approver key ids must equal the approvers' identities as skgate sees them (`jwt:<sub>`). A requester that cannot be identified

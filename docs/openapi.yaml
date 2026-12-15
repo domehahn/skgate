@@ -143,6 +143,45 @@ paths:
       responses:
         '200':
           description: Unquarantined
+  /api/v1/execution-authorizations:
+    post:
+      summary: Issue an execution authorization for one run of an admitted artifact (role authorizer or admin)
+      description: Body {decision_id, run_id, task_id?, commands[], ttl_seconds?, max_uses?}. 201 with {authorization_id, signed_authorization}; 200 when the identical request is repeated; 409 when the run already has a different authorization or the policy changed since admission; 403 for a non-ALLOW, expired or revoked decision or a command outside the admitted runtime policy.
+      responses:
+        "201": {description: Issued}
+        "200": {description: Already issued for this run, same request}
+        "403": {description: Refused}
+        "409": {description: Conflict}
+  /api/v1/execution-authorizations/{id}/consume:
+    post:
+      summary: Atomically consume one run attempt (role runner or admin)
+      description: Body {run_id, attempt_id, artifact_digest, environment}. 200 with a signed consumption proof; the same attempt_id returns the same result (replay=true); 409 when spent or bound to another run/artifact; 410 when expired; 403 when the artifact is revoked or quarantined; 503 when the store cannot answer.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Consumed}
+        "403": {description: Revoked}
+        "409": {description: Spent or mismatched}
+        "410": {description: Expired}
+  /api/v1/execution-authorizations/{id}/complete:
+    post:
+      summary: Record the receipt digest of a consumed attempt (role runner or admin)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Recorded}
+        "409": {description: Unknown attempt or already completed}
+  /api/v1/decisions/{id}/status:
+    get:
+      summary: Signed, nonce-bound status of an admission decision (role runner or admin)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: nonce, in: query, required: true, schema: {type: string, minLength: 16, maxLength: 128}}
+      responses:
+        "200": {description: Answer with signed_status}
+        "400": {description: Nonce missing}
+        "404": {description: Unknown decision (still signed)}
+        "503": {description: Store unavailable}
   /api/v1/decisions:
     get:
       summary: List Admission Decisions (Audit Trail)
