@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
@@ -313,7 +314,7 @@ func (s *SQLStore) Restore(data []byte) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec("DELETE FROM authorization_consumptions; DELETE FROM execution_authorizations; DELETE FROM decisions; DELETE FROM promotions; DELETE FROM revocations; DELETE FROM quarantines;"); err != nil {
+	if _, err := tx.Exec("TRUNCATE consumption_log; DELETE FROM authorization_consumptions; DELETE FROM execution_authorizations; DELETE FROM decisions; DELETE FROM promotions; DELETE FROM revocations; DELETE FROM quarantines;"); err != nil {
 		return err
 	}
 	for _, d := range backup.Decisions {
@@ -399,6 +400,24 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, a.ID, a.DecisionID, a.Arti
 		}
 		if _, err := tx.Exec(`INSERT INTO authorization_consumptions (authorization_id, attempt_id, run_id, use_number, consumed_at, consumed_by, completed_at, result, receipt_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 			c.AuthorizationID, c.AttemptID, c.RunID, c.UseNumber, c.ConsumedAt.UTC(), c.ConsumedBy, completed, c.Result, c.ReceiptDigest); err != nil {
+			return err
+		}
+	}
+	// The restored consumptions start a fresh chain under the current epoch. Anchors written before the restore no longer match it, which is the
+	// point: run `skgate store bump-epoch` after a restore (docs/STORE_INTEGRITY.md).
+	ep, err := readEpoch(tx)
+	if err != nil {
+		return err
+	}
+	cons := append([]Consumption(nil), b.Consumptions...)
+	sort.SliceStable(cons, func(i, j int) bool {
+		if !cons[i].ConsumedAt.Equal(cons[j].ConsumedAt) {
+			return cons[i].ConsumedAt.Before(cons[j].ConsumedAt)
+		}
+		return cons[i].UseNumber < cons[j].UseNumber
+	})
+	for _, c := range cons {
+		if _, err := appendChain(tx, ep.Epoch, c); err != nil {
 			return err
 		}
 	}

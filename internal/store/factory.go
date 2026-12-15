@@ -1,7 +1,6 @@
 package store
 
 import (
-	"database/sql"
 	"fmt"
 	"strings"
 
@@ -14,7 +13,7 @@ func NewStore(engine string, dataDir string, dsn string) (Store, error) {
 		if dsn == "" {
 			return nil, fmt.Errorf("storage engine %q requires a non-empty dsn", engine)
 		}
-		db, err := sql.Open("postgres", dsn)
+		db, err := openDB(dsn)
 		if err != nil {
 			return nil, fmt.Errorf("open database: %w", err)
 		}

@@ -242,6 +242,10 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 			status, code = 404, "SKGATE-AUTHORIZATION-UNKNOWN"
 		case errors.Is(err, store.ErrAuthorizationExpired):
 			status, code = 410, "SKGATE-AUTHORIZATION-EXPIRED"
+		case errors.Is(err, store.ErrAuthorizationBeforeEpoch):
+			status, code = 410, "SKGATE-AUTHORIZATION-STALE-EPOCH"
+		case errors.Is(err, store.ErrIntegrity):
+			status, code = 503, "SKGATE-STORE-INTEGRITY"
 		case errors.Is(err, store.ErrAuthorizationExhausted):
 			status, code = 409, "SKGATE-AUTHORIZATION-CONSUMED"
 		case errors.Is(err, store.ErrAuthorizationRunMismatch):

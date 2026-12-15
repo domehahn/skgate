@@ -112,6 +112,14 @@ func (s *SQLStore) ConsumeAuthorization(in ConsumeInput) (res ConsumeResult, err
 	case a.ArtifactDigest != in.ArtifactDigest || a.Environment != in.Environment:
 		return ConsumeResult{}, ErrAuthorizationBinding
 	}
+	// An authorization issued before the store epoch took effect predates a restore or reset of the database: it is never consumable.
+	epoch, err := readEpoch(tx)
+	if err != nil {
+		return ConsumeResult{}, fmt.Errorf("store epoch unavailable: %w", err)
+	}
+	if a.IssuedAt.Before(epoch.EffectiveAt) {
+		return ConsumeResult{}, ErrAuthorizationBeforeEpoch
+	}
 	var n int
 	if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
  + (SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2))`, a.ArtifactDigest, a.Environment).Scan(&n); err != nil {
@@ -134,10 +142,17 @@ FROM authorization_consumptions WHERE authorization_id = $1 AND attempt_id = $2`
 			c.CompletedAt = &t
 		}
 		c.Result, c.ReceiptDigest = result.String, receipt.String
+		// A replay reports the current head so that its anchor is written too: a consume answer is never sent before an anchor at least as new
+		// as the consumption it reports exists (the first answer may have been lost before its anchor was written).
+		head, herr := readHead(tx)
+		if herr != nil {
+			return ConsumeResult{}, herr
+		}
+		head.Epoch = epoch.Epoch
 		if err = tx.Commit(); err != nil {
 			return ConsumeResult{}, err
 		}
-		return ConsumeResult{Authorization: a, Consumption: c, Replay: true}, nil
+		return ConsumeResult{Authorization: a, Consumption: c, Replay: true, Chain: head}, nil
 	case !errors.Is(err, sql.ErrNoRows):
 		return ConsumeResult{}, err
 	}
@@ -155,10 +170,14 @@ FROM authorization_consumptions WHERE authorization_id = $1 AND attempt_id = $2`
 		c.AuthorizationID, c.AttemptID, c.RunID, c.UseNumber, c.ConsumedAt, c.ConsumedBy); err != nil {
 		return ConsumeResult{}, err
 	}
+	head, err := appendChain(tx, epoch.Epoch, c)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
 	if err = tx.Commit(); err != nil {
 		return ConsumeResult{}, err
 	}
-	return ConsumeResult{Authorization: a, Consumption: c}, nil
+	return ConsumeResult{Authorization: a, Consumption: c, Chain: head}, nil
 }
 
 func (s *SQLStore) CompleteAuthorization(authorizationID, attemptID, result, receiptDigest string, now time.Time) error {

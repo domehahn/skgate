@@ -114,6 +114,46 @@ CREATE TABLE IF NOT EXISTS authorization_consumptions (
 CREATE INDEX IF NOT EXISTS idx_execution_authorizations_decision ON execution_authorizations(decision_id);
 `,
 	},
+	{
+		// The tamper-evident consumption log and the signed store epoch (docs/STORE_INTEGRITY.md).
+		Version: 4,
+		Name:    "consumption_chain_and_epoch",
+		SQL: `
+CREATE TABLE IF NOT EXISTS consumption_log (
+    seq BIGINT PRIMARY KEY CHECK (seq >= 1),
+    epoch BIGINT NOT NULL,
+    authorization_id VARCHAR(128) NOT NULL,
+    attempt_id VARCHAR(256) NOT NULL,
+    run_id VARCHAR(256) NOT NULL,
+    use_number INTEGER NOT NULL,
+    consumed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    consumed_by VARCHAR(256) NOT NULL,
+    prev_hash CHAR(64) NOT NULL,
+    entry_hash CHAR(64) NOT NULL UNIQUE,
+    CONSTRAINT consumption_log_one_per_attempt UNIQUE (authorization_id, attempt_id)
+);
+
+CREATE TABLE IF NOT EXISTS store_epoch (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    epoch BIGINT NOT NULL CHECK (epoch >= 0),
+    effective_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    key_id VARCHAR(128) NOT NULL,
+    signature TEXT NOT NULL
+);
+
+-- Appending is the only normal operation. The trigger turns an accidental UPDATE or DELETE (a bug, a careless operator, a restricted role)
+-- into an error. A database administrator can drop it, which is why the chain is anchored outside the database.
+CREATE OR REPLACE FUNCTION consumption_log_append_only() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'consumption_log is append-only';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS consumption_log_no_change ON consumption_log;
+CREATE TRIGGER consumption_log_no_change BEFORE UPDATE OR DELETE ON consumption_log
+    FOR EACH ROW EXECUTE FUNCTION consumption_log_append_only();
+`,
+	},
 }
 
 // Migrate applies the pending migrations. Every migration runs in its own transaction under a PostgreSQL advisory lock, so replicas that start
