@@ -62,7 +62,10 @@ func TestKeyRevocationRacingWithConsumeHasNoWindow(t *testing.T) {
 		}(i)
 	}
 	close(start)
-	time.Sleep(25 * time.Millisecond)
+	// fire the revocation while the consumes are in flight: after about a quarter of them were spent, so that spent and refused consumes interleave
+	for dl := time.Now().Add(20 * time.Second); spent.Load() < n/4 && time.Now().Before(dl); {
+		time.Sleep(time.Millisecond)
+	}
 	code, body := call(ps[1], adminTok, "POST", "/api/v1/revocations", map[string]any{"digest": "key:evidence-key", "reason": "race test"})
 	revokedAt.Store(time.Now().UnixNano())
 	if code != 201 {
