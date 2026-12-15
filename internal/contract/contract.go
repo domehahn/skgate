@@ -45,13 +45,16 @@ type RuntimePolicy struct {
 
 // Payload is the signed content of a decision.
 type Payload struct {
-	SchemaVersion  string        `json:"schema_version"`
-	DecisionID     string        `json:"decision_id"`
-	Decision       string        `json:"decision"`
-	Environment    string        `json:"environment"`
-	Tenant         string        `json:"tenant,omitempty"`
-	Audience       string        `json:"audience"`
-	ArtifactDigest string        `json:"artifact_digest"`
+	SchemaVersion  string `json:"schema_version"`
+	DecisionID     string `json:"decision_id"`
+	Decision       string `json:"decision"`
+	Environment    string `json:"environment"`
+	Tenant         string `json:"tenant,omitempty"`
+	Audience       string `json:"audience"`
+	ArtifactDigest string `json:"artifact_digest"`
+	// PackageDigest is the digest of the package archive (.tgz) the decision was admitted for, present when ArtifactDigest is the tree digest of
+	// its unpacked contents (skil subject.tree_digest). Omitted when both are the same thing.
+	PackageDigest  string        `json:"package_digest,omitempty"`
 	PolicyName     string        `json:"policy_name"`
 	PolicyDigest   string        `json:"policy_digest"`
 	EvidenceDigest string        `json:"evidence_digest,omitempty"`

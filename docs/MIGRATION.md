@@ -106,13 +106,28 @@ SKRUN_SKGATE_TOKEN=$RUNNER skrun exec --production --authorization authz.json --
 Database: skgate applies migration 3 (`execution_authorizations`, `authorization_consumptions`) on start. It is additive. **Back up and restore
 the consumption ledger with the decisions** (`skgate backup` includes it): restoring only older decisions would re-open spent authorizations.
 
+### 3b. S-18/S-19/NEW-2 additions (all optional, all off by default)
+
+| Policy field | Effect | When to set it |
+|---|---|---|
+| `assurance.require_tree_digest` | evidence without signed `subject.tree_digest` is DENY | every policy whose artifacts are skil packages run by skrun; re-issue evidence with a skil that records it |
+| `assurance.review_requires_approval` | verdict REVIEW becomes REVIEW_REQUIRED / ALLOW with a signed `accept-review-verdict` approval | when single low findings must be acceptable by a human; add the approver keys first; **changes the policy digest**: approvals and decisions made before are stale |
+| `runtime.executables` (`{command: {path, sha256}}`), `runtime.require_executable_pins` | pins are signed into every execution authorization | every policy used with `skrun --production`: **skrun now refuses a command without a pin** (override `--allow-unpinned-executables`, not recommended) |
+
+Pins are the resolved path (symlinks evaluated, e.g. `readlink -f $(command -v git)`) and `sha256:<hex>` of that binary; re-pin after every
+OS or toolchain update of the runtime hosts. skrun and skgate versions must move together: a skrun before this change rejects authorizations that
+carry `package_digest` or `executables` (strict payload parsing), a skgate before it never issues them.
+
+API tokens are compared in constant time (`crypto/subtle`, all registered tokens, no map lookup by secret); nothing to migrate.
+
 ## 4. Upgrade tests
 
 * `internal/policy/purpose_test.go` `TestPolicyFileWithoutPurposeIsRefusedByLoadAndUpgrades`: an old file is refused naming the key; the same
   file with `purpose` loads.
 * `cmd/skgate/policy_dir_test.go`: `--dir` reports the unmigrated file, accepts the migrated one, ignores unrelated JSON, and the shipped
   examples are valid.
-* `skrun/cmd/skrun/e2e_test.go` runs the whole chain with a migrated policy.
+* `skrun/cmd/skrun/e2e_test.go` runs the whole chain with a migrated policy (including pins).
+* `skrun/cmd/skrun/e2e_skil_test.go` runs the REAL skil evidence (tree digest, REVIEW verdict) through skgate with an approval to `skrun exec --production --package`.
 
 ## 5. Rollback
 

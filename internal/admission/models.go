@@ -120,10 +120,12 @@ type Decision struct {
 	PolicyName     string          `json:"policy_name"`
 	PolicyDigest   string          `json:"policy_digest"`
 	EvidenceDigest string          `json:"evidence_digest,omitempty"`
-	EvaluatedAt    time.Time       `json:"evaluated_at"`
-	ExpiresAt      time.Time       `json:"expires_at"`
-	Issuer         string          `json:"issuer,omitempty"`
-	KeyID          string          `json:"key_id,omitempty"`
+	// TreeDigest is the signed subject.tree_digest the decision's artifact_digest carries (empty when the evidence has none).
+	TreeDigest  string    `json:"tree_digest,omitempty"`
+	EvaluatedAt time.Time `json:"evaluated_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	Issuer      string    `json:"issuer,omitempty"`
+	KeyID       string    `json:"key_id,omitempty"`
 	// RequestedBy is the authenticated identity that asked for the decision (never taken from the request body).
 	RequestedBy string `json:"requested_by,omitempty"`
 	// EvidenceSource is "signed" (derived from verified signed evidence) or "unsigned-test" (policy.assurance.allow_unsigned_evidence).

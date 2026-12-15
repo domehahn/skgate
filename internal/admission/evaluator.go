@@ -2,6 +2,7 @@ package admission
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -161,6 +162,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 				deny("SKGATE-EVIDENCE-SUBJECT-MISMATCH", "the signed evidence names another artifact than the request")
 			}
 			d.EvidenceDigest = a.EvidenceDigest
+			d.TreeDigest = a.TreeDigest
 			if bad := claimMismatches(req.Evidence, a); len(bad) > 0 {
 				deny("SKGATE-CLAIM-MISMATCH", fmt.Sprintf("request claims differ from the signed evidence: %s", strings.Join(bad, ", ")))
 			}
@@ -189,7 +191,36 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	if e.Policy.Assurance.RequireComplete && !a.Complete {
 		deny("SKGATE-ASSURANCE-INCOMPLETE", "required assurance evidence is incomplete")
 	}
-	if !a.Passed {
+	if e.Policy.Assurance.RequireTreeDigest && a.TreeDigest == "" {
+		deny("SKGATE-EVIDENCE-TREE-DIGEST-MISSING", "policy requires the signed evidence to carry subject.tree_digest (the digest of the unpacked package skrun binds)")
+	}
+	switch {
+	case a.Passed:
+	case a.ReviewOnly && e.Policy.Assurance.ReviewRequiresApproval:
+		// A REVIEW verdict is not an ALLOW. It becomes one only through a signed approval of the capability accept-review-verdict that is bound to
+		// this digest, environment and policy digest, is unexpired, and was not signed by the requester.
+		approved := false
+		var attempted []string // approvals that claim to accept the review verdict but do not verify
+		for _, rec := range req.ApprovalRecords {
+			err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, policy.ReviewApprovalCapability, requester, now)
+			if err == nil {
+				approved = true
+				break
+			}
+			if claimsCapability(rec, policy.ReviewApprovalCapability) {
+				attempted = append(attempted, err.Error())
+			}
+		}
+		switch {
+		case approved:
+		case len(attempted) > 0:
+			// An approval for the review verdict was presented and is invalid (self-approval, wrong digest/environment/policy, expired, untrusted
+			// signer): that is a refused attempt, not a missing approval.
+			deny("SKGATE-REVIEW-APPROVAL-INVALID", "the presented approval for "+policy.ReviewApprovalCapability+" is not valid: "+strings.Join(attempted, "; "))
+		default:
+			review("SKGATE-REVIEW-APPROVAL-REQUIRED", "the evidence verdict is REVIEW: a signed approval by a trusted approver is required for capability "+policy.ReviewApprovalCapability)
+		}
+	default:
 		deny("SKGATE-ASSURANCE-FAILED", "assurance evidence did not pass")
 	}
 	if e.Policy.Assurance.MaximumAge != "" {
@@ -282,12 +313,19 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		}
 	}
 	if d.Decision == Allow && a.Signed && e.Signer != nil {
+		// The digest skrun binds is the unpacked-package tree digest when the signed evidence carries one; the package (archive) digest then
+		// travels as package_digest. Revocation and status stay keyed by the package digest (decision subject).
+		boundDigest, packageDigest := d.Subject.Digest, ""
+		if a.TreeDigest != "" {
+			boundDigest, packageDigest = a.TreeDigest, d.Subject.Digest
+		}
 		env, err := e.Signer.Sign(contract.Payload{
 			DecisionID:     d.DecisionID,
 			Decision:       d.Decision,
 			Environment:    d.Environment,
 			Tenant:         d.Tenant,
-			ArtifactDigest: d.Subject.Digest,
+			ArtifactDigest: boundDigest,
+			PackageDigest:  packageDigest,
 			PolicyName:     d.PolicyName,
 			PolicyDigest:   d.PolicyDigest,
 			EvidenceDigest: d.EvidenceDigest,
@@ -295,7 +333,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			ExpiresAt:      d.ExpiresAt.Format(time.RFC3339),
 			RuntimePolicy: contract.RuntimePolicy{
 				SchemaVersion:       contract.RuntimePolicySchema,
-				ArtifactDigest:      d.Subject.Digest,
+				ArtifactDigest:      boundDigest,
 				AllowedCommands:     append([]string{}, e.Policy.Runtime.AllowedCommands...),
 				AllowedSecrets:      append([]string{}, e.Policy.Runtime.AllowedSecrets...),
 				AllowWorkspaceWrite: e.Policy.Runtime.AllowWorkspaceWrite,
@@ -349,4 +387,17 @@ func PolicyDigest(p policy.Policy) string { return policyDigest(p) }
 func policyDigest(p policy.Policy) string {
 	b, _ := json.Marshal(p)
 	return digest.Bytes(b)
+}
+
+// claimsCapability peeks at an (as yet unverified) approval payload to tell whether it is an attempt to approve capability. It is used only to
+// classify a failed approval as an invalid attempt; it never grants anything.
+func claimsCapability(env attestation.DSSEEnvelope, capability string) bool {
+	raw, err := base64.StdEncoding.DecodeString(env.Payload)
+	if err != nil {
+		return false
+	}
+	var p struct {
+		Capability string `json:"capability"`
+	}
+	return json.Unmarshal(raw, &p) == nil && p.Capability == capability
 }

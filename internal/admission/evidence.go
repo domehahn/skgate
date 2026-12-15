@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/digest"
 	"github.com/domehahn/skgate/internal/policy"
 )
 
@@ -28,6 +29,8 @@ type SecurityEvidenceV1 struct {
 	Subject         struct {
 		Digest string `json:"digest"`
 		Name   string `json:"name"`
+		// TreeDigest is the digest of the UNPACKED package in skrun's directory-digest framing, signed with the rest of the payload (S-18).
+		TreeDigest string `json:"tree_digest,omitempty"`
 	} `json:"subject"`
 	Scan struct {
 		Status        string `json:"status"`
@@ -61,6 +64,11 @@ type Assurance struct {
 	SignerKeyID     string
 	SubjectName     string // signed subject name (empty when the evidence has none)
 	Signed          bool
+	// TreeDigest is the signed subject.tree_digest ("" when the evidence carries none).
+	TreeDigest string
+	// ReviewOnly is true when the evidence is not CLEAR only because skil's verdict is REVIEW (status PASS or WARN, closure not UNSAFE): the
+	// one outcome policy.assurance.review_requires_approval turns into an approval case.
+	ReviewOnly bool
 }
 
 // RiskFromCounts is the deterministic risk mapping, applied to the SIGNED finding counts (never to a caller-supplied label):
@@ -85,6 +93,8 @@ func RiskFromCounts(critical, high, medium int) string {
 // It returns a deny code and message for every way this can fail; callers add them as DENY reasons. Derivation:
 //
 //	passed       = scan.status == "PASS" && scan.verdict == "CLEAR" && assurance.closure_state != "UNSAFE"
+//	review_only  = !passed && scan.status in (PASS, WARN) && scan.verdict == "REVIEW" && closure_state != "UNSAFE"  (policy decides: DENY, or
+//	               REVIEW_REQUIRED/ALLOW with a signed approval when assurance.review_requires_approval)
 //	complete     = payload.complete
 //	risk         = RiskFromCounts(critical_count, high_count, medium_count)
 //	capabilities = payload.capabilities
@@ -131,13 +141,22 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 		return Assurance{}, "SKGATE-EVIDENCE-EXPIRED", fmt.Errorf("signed evidence expired at %s", ev.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	caps := append([]string{}, ev.Capabilities...)
+	if ev.Subject.TreeDigest != "" {
+		if err := digest.ValidateSHA256(ev.Subject.TreeDigest); err != nil {
+			return Assurance{}, "SKGATE-EVIDENCE-PAYLOAD-INVALID", fmt.Errorf("signed subject.tree_digest: %w", err)
+		}
+	}
+	passed := ev.Scan.Status == "PASS" && ev.Scan.Verdict == "CLEAR" && ev.Assurance.ClosureState != "UNSAFE"
+	reviewOnly := !passed && (ev.Scan.Status == "PASS" || ev.Scan.Status == "WARN") && ev.Scan.Verdict == "REVIEW" && ev.Assurance.ClosureState != "UNSAFE"
 	return Assurance{
 		Provider:        ev.Provider,
 		ProviderVersion: ev.ProviderVersion,
 		IssuedAt:        ev.IssuedAt.UTC(),
 		ExpiresAt:       ev.ExpiresAt.UTC(),
 		Complete:        ev.Complete,
-		Passed:          ev.Scan.Status == "PASS" && ev.Scan.Verdict == "CLEAR" && ev.Assurance.ClosureState != "UNSAFE",
+		Passed:          passed,
+		ReviewOnly:      reviewOnly,
+		TreeDigest:      ev.Subject.TreeDigest,
 		Risk:            RiskFromCounts(ev.Scan.CriticalCount, ev.Scan.HighCount, ev.Scan.MediumCount),
 		Capabilities:    caps,
 		EvidenceDigest:  ev.EvidenceDigest,

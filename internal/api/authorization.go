@@ -114,6 +114,20 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var pins []contract.ExecutablePin
+	for _, c := range cmds {
+		if pin, ok := s.evaluator.Policy.Runtime.Executables[c]; ok {
+			pins = append(pins, contract.ExecutablePin{Command: c, Path: pin.Path, SHA256: pin.SHA256})
+		} else if s.evaluator.Policy.Runtime.RequireExecutablePins {
+			writeErr(w, 403, "SKGATE-EXECUTABLE-NOT-PINNED", fmt.Sprintf("command %q has no executable pin in the policy (runtime.executables)", c))
+			return
+		}
+	}
+	// skrun binds the digest of the directory it runs: the signed tree digest when the evidence carried one, else the admitted digest.
+	boundDigest, packageDigest := d.Subject.Digest, ""
+	if d.TreeDigest != "" {
+		boundDigest, packageDigest = d.TreeDigest, d.Subject.Digest
+	}
 	exp := now.Add(ttl)
 	if d.ExpiresAt.Before(exp) {
 		exp = d.ExpiresAt
@@ -126,7 +140,9 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		DecisionID:      d.DecisionID,
 		Environment:     d.Environment,
 		Tenant:          d.Tenant,
-		ArtifactDigest:  d.Subject.Digest,
+		ArtifactDigest:  boundDigest,
+		PackageDigest:   packageDigest,
+		Executables:     pins,
 		PolicyDigest:    d.PolicyDigest,
 		RunID:           in.RunID,
 		TaskID:          in.TaskID,
@@ -136,7 +152,7 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:       exp.Format(time.RFC3339),
 		RuntimePolicy: contract.RuntimePolicy{
 			SchemaVersion:       contract.RuntimePolicySchema,
-			ArtifactDigest:      d.Subject.Digest,
+			ArtifactDigest:      boundDigest,
 			AllowedCommands:     cmds,
 			AllowedSecrets:      append([]string{}, pol.AllowedSecrets...),
 			AllowWorkspaceWrite: pol.AllowWorkspaceWrite,

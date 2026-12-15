@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 )
 
 const SchemaVersion = "1.0.0"
+
+var sha256Pin = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 type Policy struct {
 	SchemaVersion string           `json:"schema_version"`
@@ -35,6 +39,23 @@ type AssurancePolicy struct {
 	// taken from the request body instead of signed evidence. Decisions made this way are never signed for skrun, and the server refuses to
 	// start with this set when run with --production.
 	AllowUnsignedEvidence bool `json:"allow_unsigned_evidence,omitempty"`
+	// RequireTreeDigest refuses evidence whose signed payload carries no subject.tree_digest: the digest of the unpacked package that skrun binds
+	// (S-18). Without it a package can be admitted but never run by skrun.
+	RequireTreeDigest bool `json:"require_tree_digest,omitempty"`
+	// ReviewRequiresApproval makes a skil REVIEW verdict (findings that need a human look, no BLOCK) an approval case instead of a DENY: the
+	// decision is REVIEW_REQUIRED unless a valid signed approval for the capability ReviewApprovalCapability is present (S-19). Completeness is
+	// unaffected: require_complete still applies. BLOCK/FAIL verdicts and an UNSAFE closure are never approvable.
+	ReviewRequiresApproval bool `json:"review_requires_approval,omitempty"`
+}
+
+// ReviewApprovalCapability is the capability name a signed approval must carry to accept a REVIEW verdict.
+const ReviewApprovalCapability = "accept-review-verdict"
+
+// ExecutablePin pins one authorized command to a resolved binary. Path must be absolute and symlink-free (what filepath.EvalSymlinks returns);
+// SHA256 (sha256:<hex>) is the digest of the binary. skrun refuses to run when its own resolution differs.
+type ExecutablePin struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 type SignaturePolicy struct {
@@ -70,6 +91,10 @@ type RuntimePolicy struct {
 	AllowNetwork        bool     `json:"allow_network"`
 	TimeoutSeconds      int      `json:"timeout_seconds"`
 	MaxOutputBytes      int64    `json:"max_output_bytes"`
+	// Executables pins command basenames (allowed_commands) to a resolved binary; the pins are copied into the execution authorization.
+	Executables map[string]ExecutablePin `json:"executables,omitempty"`
+	// RequireExecutablePins refuses to issue an execution authorization for a command without a pin.
+	RequireExecutablePins bool `json:"require_executable_pins,omitempty"`
 }
 
 func Load(path string) (Policy, error) {
@@ -128,6 +153,24 @@ func (p Policy) Validate() error {
 	}
 	if p.Runtime.MaxOutputBytes <= 0 {
 		return fmt.Errorf("runtime.max_output_bytes must be > 0")
+	}
+	for name, pin := range p.Runtime.Executables {
+		if !slices.Contains(p.Runtime.AllowedCommands, name) {
+			return fmt.Errorf("runtime.executables[%s]: not an allowed command", name)
+		}
+		if !strings.HasPrefix(pin.Path, "/") || strings.Contains(pin.Path, "..") || filepath.Base(pin.Path) == "" {
+			return fmt.Errorf("runtime.executables[%s]: path must be an absolute, resolved path", name)
+		}
+		if pin.SHA256 != "" && !sha256Pin.MatchString(pin.SHA256) {
+			return fmt.Errorf("runtime.executables[%s]: sha256 must be sha256:<64 hex>", name)
+		}
+	}
+	if p.Runtime.RequireExecutablePins {
+		for _, c := range p.Runtime.AllowedCommands {
+			if _, ok := p.Runtime.Executables[c]; !ok {
+				return fmt.Errorf("runtime.require_executable_pins: allowed command %q has no runtime.executables pin", c)
+			}
+		}
 	}
 	return nil
 }

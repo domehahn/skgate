@@ -33,7 +33,8 @@ inside the decision object. skrun accepts either the bare envelope or the whole 
 | `environment` | the environment this decision is for; the consumer compares it with the environment it serves |
 | `tenant` | optional; asserted by the authenticated requester (never by the artifact), scopes key authority, carried into the execution authorization |
 | `audience` | `skrun` |
-| `artifact_digest` | `sha256:<hex>` of the artifact; the consumer recomputes the digest of the directory it is about to run and compares |
+| `artifact_digest` | `sha256:<hex>` of what the consumer binds: the digest of the directory it is about to run (skrun `DigestDirectory`), which it recomputes and compares. With skil evidence that carries `subject.tree_digest` it is that tree digest (S-18); otherwise the admitted artifact digest |
+| `package_digest` | optional; present exactly when `artifact_digest` is a tree digest: the digest of the package archive (the evidence subject, the key of revocation, quarantine and status). skrun with `--package` verifies the archive has it and unpacks to `artifact_digest` |
 | `policy_name`, `policy_digest` | the skgate policy the decision was made under |
 | `evidence_digest` | digest of the signed security evidence the decision rests on |
 | `issued_at`, `expires_at` | RFC 3339 UTC, whole seconds. `expires_at` never exceeds the expiry of the signed evidence, and verifiers refuse a decision whose remaining lifetime exceeds 7 days |
@@ -77,7 +78,8 @@ request returns the stored authorization (200), a different one for the same run
 |---|---|
 | `authorization_id`, `decision_id` | this authorization and the admission decision it derives from |
 | `audience` (`skrun`), `environment`, `tenant` | where and for whom |
-| `artifact_digest`, `policy_digest` | the admitted artifact and the policy it was admitted under |
+| `artifact_digest`, `package_digest`, `policy_digest` | `artifact_digest` is what skrun binds (the tree digest when the evidence carries one, as in the decision); `package_digest` the admitted archive digest (omitted when equal); the policy it was admitted under |
+| `executables` | optional, sorted by command: `{command, path, sha256}` pins from the policy (`runtime.executables`): the resolved absolute binary skrun must execute for that command. skrun resolves the command (LookPath, symlinks evaluated) and refuses, before consuming, when the path or digest differs; with `runtime.require_executable_pins` issuance is refused for a command without a pin (`SKGATE-EXECUTABLE-NOT-PINNED`) |
 | `run_id`, `task_id` | the one run (and task) it is bound to |
 | `commands`, `max_uses` | the command basenames it allows (equal to `runtime_policy.allowed_commands`) and the counted uses |
 | `issued_at`, `expires_at`, `issued_by`, `key_id` | at most one hour; skgate's signer |
@@ -85,7 +87,9 @@ request returns the stored authorization (200), a different one for the same run
 
 ### Consumption (replay and multi-use protection)
 
-`POST /api/v1/execution-authorizations/{id}/consume` (role `runner`) with `{"run_id","attempt_id","artifact_digest","environment"}`.
+`POST /api/v1/execution-authorizations/{id}/consume` (role `runner`) with `{"run_id","attempt_id","artifact_digest","environment"}`. `artifact_digest` here is
+the ADMISSION digest: `package_digest` when the authorization has one, else its `artifact_digest` (skgate keys the stored authorization, revocation
+and status by the admitted package digest; the signed consumption and status answers carry that same value).
 The attempt id (16-128 characters, unguessable) is the idempotency key. Atomically, in one critical section:
 
 1. the authorization exists, is unexpired, and run id, artifact digest and environment equal the stored ones (otherwise 404/410/409);

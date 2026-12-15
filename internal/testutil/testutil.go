@@ -27,6 +27,7 @@ type Evidence struct {
 		ArtifactType string `json:"artifact_type"`
 		Name         string `json:"name,omitempty"`
 		Version      string `json:"version,omitempty"`
+		TreeDigest   string `json:"tree_digest,omitempty"`
 	} `json:"subject"`
 	Scan struct {
 		Status        string `json:"status"`

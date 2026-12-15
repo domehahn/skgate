@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -94,6 +95,23 @@ func (a *Authenticator) ValidateReadiness() error {
 	return nil
 }
 
+// matchAPIToken compares the presented token with EVERY registered token in constant time (crypto/subtle over fixed-size digests, no early
+// exit, no map lookup keyed by the secret), so neither the position of the first differing byte nor the length of a registered token leaks
+// through timing.
+func (a *Authenticator) matchAPIToken(token string) (Role, bool) {
+	presented := sha256.Sum256([]byte(token))
+	var found Role
+	match := 0
+	for registered, role := range a.apiTokens {
+		sum := sha256.Sum256([]byte(registered))
+		if subtle.ConstantTimeCompare(presented[:], sum[:]) == 1 {
+			found = role
+			match = 1
+		}
+	}
+	return found, match == 1
+}
+
 func (a *Authenticator) RegisterAPIToken(token string, role Role) {
 	a.apiTokens[token] = role
 }
@@ -132,7 +150,7 @@ func (a *Authenticator) AuthenticatePrincipal(authHeader string) (Principal, err
 	token := parts[1]
 
 	// 1. Check if token matches static API token
-	if role, ok := a.apiTokens[token]; ok {
+	if role, ok := a.matchAPIToken(token); ok {
 		return Principal{Subject: TokenSubject(token), Role: role}, nil
 	}
 
