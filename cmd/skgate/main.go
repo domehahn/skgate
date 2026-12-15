@@ -172,7 +172,11 @@ func runEvaluate(args []string) error {
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN connection string for postgres engine")
 	keyFile := fs.String("decision-key-file", "", "hex Ed25519 private key; signs ALLOW decisions (Decision Contract v1)")
-	prod := fs.Bool("production", false, "refuse test-only policy switches and require --decision-key-file")
+	prod := fs.Bool("production", false, "refuse test-only policy switches and inline trust roots, require --decision-key-file and a trust registry")
+	bundleFile := fs.String("trust-bundle", "", "root-signed trust registry (required by --production)")
+	rootKeyFile := fs.String("trust-root-key-file", "", "pinned root public key(s), hex, one per line")
+	trustState := fs.String("trust-state", "", "persistent state of the installed registry")
+	trustGenesis := fs.Bool("trust-genesis", false, "install the FIRST registry (only valid when there is no trust state)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -181,6 +185,9 @@ func runEvaluate(args []string) error {
 	}
 	p, err := policy.Load(*pp)
 	if err != nil {
+		return err
+	}
+	if p, err = applyTrustBundle(p, *bundleFile, *rootKeyFile, *trustState, *trustGenesis, time.Now()); err != nil {
 		return err
 	}
 	b, err := os.ReadFile(*in)

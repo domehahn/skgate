@@ -4,7 +4,9 @@ Requirements: ADP-E07-R006, R007, R010, R014, R019, R021, R023, R027 (see the PR
 
 ## 1. Trust roots (no trust on first use)
 
-By default the trusted keys are listed in the policy file. A production deployment can instead say `signatures.trust_bundle: true`: the policy then lists
+**`--production` requires the registry** (`serve` and `evaluate`): `Policy.ValidateProduction` refuses a policy without `signatures.trust_bundle: true`, so a production gate never starts from keys listed in the policy file or without the root-signed registry (`--trust-bundle`, `--trust-root-key-file`, `--trust-state`). Without `--production` (tests, development) keys listed in the policy file keep working; that path is not a production path. `--trust-genesis` is idempotent for the very bundle that is installed, so a unit that always passes it restarts cleanly.
+
+A production deployment says `signatures.trust_bundle: true`: the policy then lists
 NO key (inline keys next to it are refused), and `skgate serve` refuses to start without
 
 * `--trust-root-key-file`: one or more hex Ed25519 **root** public keys, one per line. This is the only thing trusted out of band (pinned by the operator);
@@ -45,3 +47,12 @@ Effects, all tested: **admission**: DENY `SKGATE-EVIDENCE-KEY-REVOKED` / `-EVIDE
 evidence key or evidence was revoked since (403 `SKGATE-EVIDENCE-REVOKED`); **consume**: refused (403); **runtime kill-switch**: the signed status of the decision
 becomes `revoked`, which skrun polls every `--recheck-interval` and aborts the run on. A ledger that cannot answer counts as revoked. Known bound: the window
 between a revocation and the next status poll of a run in flight (default 30 s plus the request timeout), as in `DECISION_CONTRACT.md`.
+
+## Revocation is atomic with consumption
+
+`POST /authorizations/{id}/consume` hands the identifiers of the decision's evidence key (`key:<id>`) and evidence (`evidence:<digest>`) to the store
+(`ConsumeInput.ExtraRevocationIDs`). The check happens INSIDE the critical section of the consumption: PostgreSQL takes the advisory lock of every identifier
+(sorted, the same namespace `Revoke` uses, so there is no deadlock) before it reads the ledger, and the file store checks under its exclusive file lock. A
+revocation that returned before a consume committed is therefore always seen, on every replica: there is no window between checking and spending. A ledger
+that cannot answer yields a retryable 503, never a verdict. Test: `internal/multiproc.TestKeyRevocationRacingWithConsumeHasNoWindow` (three real processes on
+one PostgreSQL, 60 consumes racing a key revocation), `internal/store.TestConsumeRefusedWhenAnExtraIdentifierIsRevoked` (both stores).

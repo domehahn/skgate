@@ -48,6 +48,10 @@ type ConsumeInput struct {
 	Environment     string
 	ConsumedBy      string
 	Now             time.Time
+	// ExtraRevocationIDs are further identifiers of the ledger ("key:<id>", "evidence:<digest>") whose revocation refuses the consume. They are
+	// checked INSIDE the critical section of the consumption (PostgreSQL: the advisory locks of all of them are taken, in sorted order, before the
+	// check; file store: the exclusive file lock), so a revocation that returned before the consume committed is always seen: no window.
+	ExtraRevocationIDs []string
 }
 
 // ConsumeResult is the outcome of a successful consume. Replay is true when AttemptID had already been consumed (idempotent retry).

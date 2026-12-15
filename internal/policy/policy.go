@@ -30,6 +30,9 @@ type Policy struct {
 	Runtime       RuntimePolicy    `json:"runtime"`
 	// Evaluation switches this skgate into assurance mode for evaluation runs (docs/EVALUATION_ISSUER.md). Absent: the evaluation endpoints are off.
 	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
+
+	// registryApplied is set by WithRegistryKeys: the keys of this policy value came from a verified trust registry, not from the file.
+	registryApplied bool
 }
 
 // EvaluationPolicy configures the Evaluation Authorization issuer (assurance mode): skgate, as the assurance authority, signs the twin Evaluation
@@ -130,6 +133,7 @@ func (p Policy) WithRegistryKeys(trusted, approvers []attestation.TrustedKey) (P
 		return Policy{}, fmt.Errorf("the trust registry does not fit the policy: %w", err)
 	}
 	q.Signatures.TrustBundle = true
+	q.registryApplied = true
 	return q, nil
 }
 
@@ -250,7 +254,7 @@ func (p Policy) Validate() error {
 }
 
 func (p Policy) validateEvaluation() error {
-	if p.Assurance.RequireEvaluation && !p.Signatures.TrustBundle {
+	if p.Assurance.RequireEvaluation && !(p.Signatures.TrustBundle && !p.registryApplied) {
 		n := 0
 		for _, k := range p.Signatures.TrustedKeys {
 			if k.Purpose == attestation.PurposeEvaluationVerifier {
@@ -304,6 +308,9 @@ func (p Policy) ValidateProduction() error {
 	if p.Assurance.AllowUnsignedEvidence {
 		return fmt.Errorf("assurance.allow_unsigned_evidence is test-only and refused in production")
 	}
+	if !p.Signatures.TrustBundle {
+		return fmt.Errorf("production requires signatures.trust_bundle: trusted keys come from a root-signed, versioned, rollback-protected trust registry (docs/TRUST_REGISTRY.md), never from keys listed in the policy file (those are for non-production use only)")
+	}
 	return nil
 }
 
@@ -327,7 +334,7 @@ func (p Policy) ApproverSet() []attestation.TrustedKey {
 // validateKeys enforces the key authority model: every trusted key has exactly one known purpose, ids and key material are unique across all
 // key lists (one key, one purpose, one role), scopes only name environments the policy serves, and signed evidence needs an evidence-provider.
 func (p Policy) validateKeys() error {
-	if p.Signatures.TrustBundle {
+	if p.Signatures.TrustBundle && !p.registryApplied {
 		if len(p.Signatures.TrustedKeys) > 0 || len(p.Capabilities.ApproverKeys) > 0 {
 			return fmt.Errorf("signatures.trust_bundle is set: trusted_keys and approver_keys must come from the trust registry, not from the policy file")
 		}

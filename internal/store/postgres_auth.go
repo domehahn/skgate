@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
@@ -97,8 +98,15 @@ func (s *SQLStore) ConsumeAuthorization(in ConsumeInput) (res ConsumeResult, err
 	}()
 	// Lock order: digest advisory lock, then the authorization row. The digest comes from the caller; if it is wrong the binding check below
 	// refuses without consuming, so locking the wrong digest only costs contention.
-	if err = lockDigest(tx, in.ArtifactDigest); err != nil {
-		return ConsumeResult{}, err
+	lockIDs := append([]string{in.ArtifactDigest}, in.ExtraRevocationIDs...)
+	sort.Strings(lockIDs) // one global order: a revoke of one id and a consume locking several cannot deadlock
+	for i, id := range lockIDs {
+		if i > 0 && id == lockIDs[i-1] {
+			continue
+		}
+		if err = lockDigest(tx, id); err != nil {
+			return ConsumeResult{}, err
+		}
 	}
 	a, err := scanAuth(tx.QueryRow(authSelect+" WHERE id = $1 FOR UPDATE", in.AuthorizationID))
 	if err != nil {
@@ -120,13 +128,15 @@ func (s *SQLStore) ConsumeAuthorization(in ConsumeInput) (res ConsumeResult, err
 	if a.IssuedAt.Before(epoch.EffectiveAt) {
 		return ConsumeResult{}, ErrAuthorizationBeforeEpoch
 	}
-	var n int
-	if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
- + (SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2))`, a.ArtifactDigest, a.Environment).Scan(&n); err != nil {
-		return ConsumeResult{}, fmt.Errorf("revocation state unavailable: %w", err)
-	}
-	if n > 0 {
-		return ConsumeResult{}, ErrAuthorizationRevoked
+	for _, id := range append([]string{a.ArtifactDigest}, in.ExtraRevocationIDs...) {
+		var n int
+		if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
+ + (SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2))`, id, a.Environment).Scan(&n); err != nil {
+			return ConsumeResult{}, fmt.Errorf("revocation state unavailable: %w", err)
+		}
+		if n > 0 {
+			return ConsumeResult{}, ErrAuthorizationRevoked
+		}
 	}
 	var c Consumption
 	var completed sql.NullTime

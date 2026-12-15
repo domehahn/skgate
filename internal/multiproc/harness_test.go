@@ -8,7 +8,9 @@ package multiproc
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,7 +26,9 @@ import (
 
 	_ "github.com/lib/pq"
 
+	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/testutil"
+	"github.com/domehahn/skgate/internal/trustbundle"
 )
 
 const (
@@ -172,8 +176,10 @@ type fixture struct {
 	policy  string
 	keyFile string
 	pubHex  string
-	decID   string // an ALLOW decision, evaluated once and stored in the database
-	digest  string
+	// the trust registry (production refuses keys listed in the policy file): a root-signed bundle with the evidence key, the pinned root key
+	bundle, rootKeyFile string
+	decID               string // an ALLOW decision, evaluated once and stored in the database
+	digest              string
 }
 
 // proc is one skgate serve --production OS process.
@@ -258,7 +264,8 @@ type extra struct {
 func (fx *fixture) newProc(t *testing.T, name string, e extra) *proc {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	args := []string{"serve", "--production", "--policy", fx.policy, "--decision-key-file", fx.keyFile, "--addr", addr, "--storage", "postgres", "--dsn", e.storageDSN}
+	args := []string{"serve", "--production", "--policy", fx.policy, "--decision-key-file", fx.keyFile, "--addr", addr, "--storage", "postgres", "--dsn", e.storageDSN,
+		"--trust-bundle", fx.bundle, "--trust-root-key-file", fx.rootKeyFile, "--trust-state", filepath.Join(fx.dir, "trust-state-"+name+".json"), "--trust-genesis"}
 	if len(e.anchors) > 0 {
 		args = append(args, "--anchor-file", strings.Join(e.anchors, ","))
 	}
@@ -284,7 +291,7 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "mp", "environments": []string{"production"},
 		"assurance":    map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true},
-		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trusted_keys": []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evKey.PublicKeyPEM}}},
+		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
 		"provenance":   map[string]any{"required": false},
 		"risk":         map[string]any{"maximum": "medium"},
@@ -293,6 +300,21 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	fx.policy = filepath.Join(dir, "policy.json")
 	b, _ := json.Marshal(pol)
 	if err := os.WriteFile(fx.policy, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	env, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		TrustedKeys: []attestation.TrustedKey{evKey}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bb, _ := json.Marshal(env)
+	fx.bundle = filepath.Join(dir, "trust-bundle.json")
+	fx.rootKeyFile = filepath.Join(dir, "root.pub")
+	if err := os.WriteFile(fx.bundle, bb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fx.rootKeyFile, []byte(hex.EncodeToString(rootPub)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fx.keyFile = filepath.Join(dir, "decision.key")

@@ -421,10 +421,7 @@ func randomHex(n int) string {
 // evidenceRevoked reports whether the key that signed a decision's evidence, or the evidence itself, has been revoked since the decision was made.
 // That invalidates the decision: no new execution authorization, no consume, and `revoked` in every status answer, which skrun polls and aborts on.
 func (s *Server) evidenceRevoked(d admission.Decision) (bool, error) {
-	for _, id := range []string{"key:" + d.EvidenceKeyID, "evidence:" + d.EvidenceDigest} {
-		if id == "key:" || id == "evidence:" {
-			continue
-		}
+	for _, id := range evidenceRevocationIDs(d) {
 		rv, err := s.store.IsRevoked(id, d.Environment)
 		if err != nil {
 			return false, err
@@ -441,4 +438,16 @@ func (s *Server) evidenceRevokedFlag(d admission.Decision, err *error) bool {
 	rv, e := s.evidenceRevoked(d)
 	*err = e
 	return rv || e != nil
+}
+
+// evidenceRevocationIDs are the ledger identifiers whose revocation invalidates a decision: the key that signed its evidence and the evidence itself.
+func evidenceRevocationIDs(d admission.Decision) []string {
+	var ids []string
+	if d.EvidenceKeyID != "" {
+		ids = append(ids, "key:"+d.EvidenceKeyID)
+	}
+	if d.EvidenceDigest != "" {
+		ids = append(ids, "evidence:"+d.EvidenceDigest)
+	}
+	return ids
 }

@@ -223,6 +223,9 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "SKGATE-AUTHORIZATION-UNKNOWN", "no such execution authorization")
 		return
 	}
+	// The identifiers of the evidence key and the evidence of the decision are handed to the store, which checks their revocation INSIDE the critical
+	// section of the consumption (see store.ConsumeInput.ExtraRevocationIDs): there is no window between this check and the use being spent.
+	var extra []string
 	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil {
 		d, found, derr := s.store.GetDecision(a.DecisionID)
 		if derr != nil {
@@ -230,19 +233,10 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if found {
-			er, eerr := s.evidenceRevoked(d)
-			if eerr != nil {
-				// the ledger cannot answer: nothing is consumed and the caller may retry (503), it is not a verdict
-				writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation status of the evidence or its key")
-				return
-			}
-			if er {
-				writeErr(w, 403, "SKGATE-EVIDENCE-REVOKED", "the evidence this decision rests on, or the key that signed it, has been revoked")
-				return
-			}
+			extra = evidenceRevocationIDs(d)
 		}
 	}
-	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{
+	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{ExtraRevocationIDs: extra,
 		AuthorizationID: r.PathValue("id"), RunID: in.RunID, AttemptID: in.AttemptID, ArtifactDigest: in.ArtifactDigest, Environment: in.Environment,
 		ConsumedBy: principalFrom(r).Subject, Now: now,
 	})

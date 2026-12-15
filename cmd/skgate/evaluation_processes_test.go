@@ -24,6 +24,7 @@ import (
 	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/testutil"
+	"github.com/domehahn/skgate/internal/trustbundle"
 )
 
 // Two REAL skgate processes (the built binary, `skgate serve --production --storage postgres`) on one real PostgreSQL. The single use of an
@@ -87,10 +88,10 @@ type proc struct {
 	log *bytes.Buffer
 }
 
-func startSkgate(t *testing.T, bin, polFile, keyFile, evalKeyFile, dsn string) *proc {
+func startSkgate(t *testing.T, bin, polFile, keyFile, evalKeyFile, dsn string, trust ...string) *proc {
 	t.Helper()
 	port := freePort(t)
-	cmd := exec.Command(bin, "serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--evaluation-authorizer-key-file", evalKeyFile, "--storage", "postgres", "--dsn", dsn,
+	cmd := exec.Command(bin, "serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--evaluation-authorizer-key-file", evalKeyFile, "--storage", "postgres", "--dsn", dsn, "--trust-bundle", trust[0], "--trust-root-key-file", trust[1], "--trust-state", trust[2], "--trust-genesis",
 		"--addr", fmt.Sprintf("127.0.0.1:%d", port), "--data-dir", t.TempDir())
 	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+procAdminTok, "SKGATE_RUNNER_TOKEN="+procRunnerTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+procIssuerTok)
 	var buf bytes.Buffer
@@ -140,7 +141,7 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	p := policy.Policy{
 		SchemaVersion: "1.0.0", Name: "p", Environments: []string{"production"},
 		Assurance:  policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true},
-		Signatures: policy.SignaturePolicy{TrustedKeys: []attestation.TrustedKey{ek}},
+		Signatures: policy.SignaturePolicy{TrustBundle: true},
 		Risk:       policy.RiskPolicy{Maximum: "low"},
 		Runtime:    policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
 		Evaluation: &policy.EvaluationPolicy{Environment: "assurance-eval", PinnedSpecs: []policy.PinnedSpec{{SpecDigest: procSpec, SuiteDigest: procSuite}}, RunnerKeys: []string{procRunner},
@@ -161,7 +162,18 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	if err := os.WriteFile(evalKeyFile, []byte(hex.EncodeToString(esk)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a, b := startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn), startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn)
+	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	benv, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		TrustedKeys: []attestation.TrustedKey{ek}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bb, _ := json.Marshal(benv)
+	bundleFile, rootFile := filepath.Join(dir, "bundle.json"), filepath.Join(dir, "root.pub")
+	_ = os.WriteFile(bundleFile, bb, 0o600)
+	_ = os.WriteFile(rootFile, []byte(hex.EncodeToString(rootPub)+"\n"), 0o600)
+	a := startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn, bundleFile, rootFile, filepath.Join(dir, "state-a.json"))
+	b := startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn, bundleFile, rootFile, filepath.Join(dir, "state-b.json"))
 	procs := []*proc{a, b}
 
 	req := map[string]any{"run_id": "proc-run-1", "task_id": "task-1", "artifact_digest": procTree, "package_digest": procPkg, "spec_digest": procSpec, "suite_digest": procSuite,

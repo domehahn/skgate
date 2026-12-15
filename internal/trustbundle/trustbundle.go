@@ -164,10 +164,10 @@ func Accept(v *Verified, statePath string, genesis bool, now time.Time) error {
 		if v.Bundle.Version != 1 || v.Bundle.PreviousDigest != "" {
 			return errors.New("a genesis bundle must have version 1 and no previous digest")
 		}
-	case genesis:
-		return errors.New("--trust-genesis is only valid when there is no trust state")
 	case v.Bundle.Version == cur.Version && v.Digest == cur.Digest:
-		return nil // the same bundle again (a restart)
+		return nil // the same bundle again (a restart, also of a unit that always passes --trust-genesis)
+	case genesis:
+		return errors.New("--trust-genesis is only valid when there is no trust state (or for the very bundle that is installed)")
 	case v.Bundle.Version <= cur.Version:
 		return fmt.Errorf("rollback refused: bundle version %d is not newer than the installed version %d", v.Bundle.Version, cur.Version)
 	case v.Bundle.PreviousDigest != cur.Digest:
