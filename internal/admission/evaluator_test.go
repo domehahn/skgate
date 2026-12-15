@@ -31,6 +31,8 @@ func basePolicy() policy.Policy {
 			MinimumVersion:  "0.6.0",
 			MaximumAge:      "168h",
 			RequireComplete: true,
+			// These tests exercise the other admission rules with claims in the request; the signed path is tested in signed_evidence_test.go.
+			AllowUnsignedEvidence: true,
 		},
 		Signatures: policy.SignaturePolicy{
 			Required:          false,
@@ -59,18 +61,15 @@ func baseReq(now time.Time) EvaluationRequest {
 		},
 		Environment: "production",
 		Evidence: Evidence{
-			SchemaVersion:      "1.0.0",
-			SubjectDigest:      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			Provider:           "skil",
-			ProviderVersion:    "0.6.0",
-			CompletedAt:        now.Add(-time.Hour),
-			Complete:           true,
-			Passed:             true,
-			SignatureVerified:  true,
-			SignerIdentity:     "trusted-ci",
-			ProvenanceVerified: true,
-			Risk:               "low",
-			Capabilities:       []string{"filesystem_read"},
+			SchemaVersion:   "1.0.0",
+			SubjectDigest:   "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Provider:        "skil",
+			ProviderVersion: "0.6.0",
+			CompletedAt:     Ptr(now.Add(-time.Hour)),
+			Complete:        Ptr(true),
+			Passed:          Ptr(true),
+			Risk:            "low",
+			Capabilities:    []string{"filesystem_read"},
 		},
 	}
 }
@@ -92,7 +91,7 @@ func TestUnverifiedClientBooleanRejected(t *testing.T) {
 	now := time.Now()
 	p := basePolicy()
 	p.Signatures.Required = true
-	req := baseReq(now) // Has SignatureVerified: true, but no cryptographic payload!
+	req := baseReq(now) // no cryptographic payload
 
 	e := New(p)
 	d := e.Evaluate(req)
@@ -169,7 +168,7 @@ func TestWrongDigest(t *testing.T) {
 func TestStaleEvidence(t *testing.T) {
 	now := time.Now()
 	r := baseReq(now)
-	r.Evidence.CompletedAt = now.Add(-10 * 24 * time.Hour)
+	r.Evidence.CompletedAt = Ptr(now.Add(-10 * 24 * time.Hour))
 	e := New(basePolicy())
 	e.Now = func() time.Time { return now }
 	d := e.Evaluate(r)

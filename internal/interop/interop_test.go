@@ -6,10 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,10 +20,23 @@ import (
 	"github.com/domehahn/skgate/internal/admission"
 	"github.com/domehahn/skgate/internal/api"
 	"github.com/domehahn/skgate/internal/auth"
+	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
+	"github.com/domehahn/skgate/internal/testutil"
 )
+
+// writeDecisionKey writes a fresh hex Ed25519 decision key (mode 0600) and returns its path.
+func writeDecisionKey(t *testing.T) string {
+	t.Helper()
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	p := filepath.Join(t.TempDir(), "decision.key")
+	if err := os.WriteFile(p, []byte(hex.EncodeToString(sk)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
 
 // TestToolchainLifecycleContractUnit tests the local component contract lifecycle unit logic:
 // skcr (registry artifact) -> skil (evidence generator) -> skgate (admission check)
@@ -29,7 +45,8 @@ import (
 func TestToolchainLifecycleContractUnit(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
-	builderKey := attestation.TrustedKey{ID: "builder-1", Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}
+	builderKey := attestation.TrustedKey{ID: "builder-1", Purpose: attestation.PurposeBuilder, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}
+	evPriv, evKey := testutil.Key(t, "skil-1")
 	pol := policy.Policy{
 		SchemaVersion: "1.0.0",
 		Name:          "enterprise-production-policy",
@@ -43,7 +60,7 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 		Signatures: policy.SignaturePolicy{
 			Required:          false,
 			TrustedIdentities: []string{"github.com/domehahn/skgate/.github/workflows/release.yml"},
-			TrustedKeys:       []attestation.TrustedKey{builderKey},
+			TrustedKeys:       []attestation.TrustedKey{evKey, builderKey},
 		},
 		Capabilities: policy.CapabilityPolicy{
 			Deny:             []string{"unrestricted_network"},
@@ -65,7 +82,12 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
 
-	srv := api.New(admission.New(pol), st, "skgate-token-prod", true, nil)
+	decisionKey := writeDecisionKey(t)
+	signer, err := contract.LoadSigner(decisionKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := api.New(admission.New(pol).WithSigner(signer), st, "skgate-token-prod", true, nil)
 	srv.WithAuthenticator(auth.NewAuthenticator("skgate-token-prod", nil))
 	handler := srv.Handler()
 
@@ -81,16 +103,10 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 		},
 		Environment: "staging",
 		Evidence: admission.Evidence{
-			SchemaVersion:   "1.0.0",
-			SubjectDigest:   artifactDigest,
-			Provider:        "skil",
-			ProviderVersion: "0.6.0",
-			CompletedAt:     now,
-			Complete:        true,
-			Passed:          true,
-			Risk:            "low",
-			Capabilities:    []string{"filesystem_read"},
-			DSSEEnvelope:    dsseFor(priv, "builder-1", artifactDigest),
+			SchemaVersion:    "1.0.0",
+			SubjectDigest:    artifactDigest,
+			SecurityEvidence: testutil.Sign(testutil.Clean(artifactDigest, now), evPriv, "skil-1"),
+			DSSEEnvelope:     dsseFor(priv, "builder-1", artifactDigest),
 		},
 	}
 
@@ -111,14 +127,7 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 	}
 
 	// Step 2: Promotion (skpm -> SkillForge -> promote to production bound to decision_id)
-	promoReq := store.Promotion{
-		DecisionID:  decStage1.DecisionID,
-		Digest:      artifactDigest,
-		Environment: "staging",
-		PromotedBy:  "SkillForge-CI",
-		Reason:      "Automated pipeline verification passed",
-	}
-	bodyPromo, _ := json.Marshal(promoReq)
+	bodyPromo, _ := json.Marshal(map[string]string{"decision_id": decStage1.DecisionID, "digest": artifactDigest, "environment": "staging", "reason": "Automated pipeline verification passed"})
 	reqPromo := httptest.NewRequest(http.MethodPost, "/api/v1/promotions", bytes.NewReader(bodyPromo))
 	reqPromo.Header.Set("Authorization", "Bearer skgate-token-prod")
 	recPromo := httptest.NewRecorder()
@@ -150,15 +159,15 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 	if decStage2.RuntimePolicy == nil || decStage2.RuntimePolicy.ArtifactDigest != artifactDigest {
 		t.Fatalf("expected effective runtime policy bound to digest %s", artifactDigest)
 	}
+	if decStage2.SignedDecision == nil {
+		t.Fatal("an ALLOW decision from a server with a decision key must carry a signed Decision Contract v1 envelope")
+	}
+	if p, err := contract.Verify(*decStage2.SignedDecision, signer.PublicKey(), time.Now()); err != nil || p.ArtifactDigest != artifactDigest || p.Environment != "production" {
+		t.Fatalf("signed decision does not verify or is bound wrongly: %v %+v", err, p)
+	}
 
 	// Step 4: Emergency Revocation (Security Event)
-	revReq := store.Revocation{
-		Digest:      artifactDigest,
-		Environment: "production",
-		RevokedBy:   "Security-SecOps",
-		Reason:      "CVE-2026-9999 emergency revocation",
-	}
-	bodyRev, _ := json.Marshal(revReq)
+	bodyRev, _ := json.Marshal(map[string]string{"digest": artifactDigest, "environment": "production", "reason": "CVE-2026-9999 emergency revocation"})
 	reqRev := httptest.NewRequest(http.MethodPost, "/api/v1/revocations", bytes.NewReader(bodyRev))
 	reqRev.Header.Set("Authorization", "Bearer skgate-token-prod")
 	recRev := httptest.NewRecorder()
@@ -182,14 +191,7 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 	}
 
 	// Step 6: Quarantine API verification
-	quarReq := store.Quarantine{
-		Digest:        artifactDigest,
-		Environment:   "production",
-		QuarantinedBy: "SecOps",
-		Reason:        "Active incident isolation",
-		IncidentID:    "INC-2026-001",
-	}
-	bodyQuar, _ := json.Marshal(quarReq)
+	bodyQuar, _ := json.Marshal(map[string]string{"digest": artifactDigest, "environment": "production", "reason": "Active incident isolation", "incident_id": "INC-2026-001"})
 	reqQuar := httptest.NewRequest(http.MethodPost, "/api/v1/quarantines", bytes.NewReader(bodyQuar))
 	reqQuar.Header.Set("Authorization", "Bearer skgate-token-prod")
 	recQuar := httptest.NewRecorder()

@@ -24,7 +24,7 @@ func skilEvidence(t *testing.T) (*attestation.DSSEEnvelope, attestation.TrustedK
 		t.Fatal(err)
 	}
 	pem, _ := os.ReadFile("../crypto/attestation/testdata/skil-provenance-key.pem")
-	return &env, attestation.TrustedKey{ID: env.Signatures[0].KeyID, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem)}
+	return &env, attestation.TrustedKey{ID: env.Signatures[0].KeyID, Purpose: attestation.PurposeBuilder, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem)}
 }
 
 func TestProductionPolicyAdmitsARealSkilArtifact(t *testing.T) {
@@ -42,7 +42,7 @@ func TestProductionPolicyAdmitsARealSkilArtifact(t *testing.T) {
 		"another artifact digest": func() { req.Subject.Digest = "sha256:" + strings.Repeat("0", 64) },
 		"no trusted keys":         func() { p.Signatures.TrustedKeys = nil },
 		"another trusted key": func() {
-			p.Signatures.TrustedKeys = []attestation.TrustedKey{{ID: key.ID, Algorithm: attestation.AlgEd25519, PublicKeyPEM: strings.Replace(key.PublicKeyPEM, "A", "B", 1)}}
+			p.Signatures.TrustedKeys = []attestation.TrustedKey{{ID: key.ID, Purpose: key.Purpose, Algorithm: attestation.AlgEd25519, PublicKeyPEM: strings.Replace(key.PublicKeyPEM, "A", "B", 1)}}
 		},
 		"tampered signature": func() {
 			c := *env

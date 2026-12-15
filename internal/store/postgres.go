@@ -37,8 +37,14 @@ func (s *SQLStore) SaveDecision(d admission.Decision) error {
 INSERT INTO decisions (decision_id, schema_version, decision, subject_name, subject_version, subject_digest, environment, policy_name, policy_digest, evaluated_at, data)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (decision_id) DO NOTHING`
-	_, err = s.db.Exec(query, d.DecisionID, d.SchemaVersion, d.Decision, d.Subject.Name, d.Subject.Version, d.Subject.Digest, d.Environment, d.PolicyName, d.PolicyDigest, d.EvaluatedAt.UTC(), string(b))
-	return err
+	res, err := s.db.Exec(query, d.DecisionID, d.SchemaVersion, d.Decision, d.Subject.Name, d.Subject.Version, d.Subject.Digest, d.Environment, d.PolicyName, d.PolicyDigest, d.EvaluatedAt.UTC(), string(b))
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("decision_id %q already exists: decision ids are unique", d.DecisionID)
+	}
+	return nil
 }
 
 func (s *SQLStore) GetDecisions() ([]admission.Decision, error) {
@@ -153,9 +159,18 @@ func (s *SQLStore) Revoke(r Revocation) error {
 	if r.RevokedAt.IsZero() {
 		r.RevokedAt = time.Now().UTC()
 	}
-	query := `INSERT INTO revocations (id, digest, environment, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6)`
-	_, err := s.db.Exec(query, r.ID, r.Digest, r.Environment, r.RevokedBy, r.RevokedAt.UTC(), r.Reason)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockDigest(tx, r.Digest); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO revocations (id, digest, environment, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6)`, r.ID, r.Digest, r.Environment, r.RevokedBy, r.RevokedAt.UTC(), r.Reason); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLStore) GetRevocations(env string) ([]Revocation, error) {
@@ -199,9 +214,18 @@ func (s *SQLStore) Quarantine(q Quarantine) error {
 	if q.QuarantinedAt.IsZero() {
 		q.QuarantinedAt = time.Now().UTC()
 	}
-	query := `INSERT INTO quarantines (id, digest, environment, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7)`
-	_, err := s.db.Exec(query, q.ID, q.Digest, q.Environment, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockDigest(tx, q.Digest); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO quarantines (id, digest, environment, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7)`, q.ID, q.Digest, q.Environment, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLStore) GetQuarantines(env string) ([]Quarantine, error) {
@@ -260,13 +284,19 @@ func (s *SQLStore) Backup() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	auths, cons, err := s.exportAuthorizations()
+	if err != nil {
+		return nil, err
+	}
 	backup := BackupData{
-		SchemaVersion: "1.0.0",
-		ExportedAt:    time.Now().UTC(),
-		Decisions:     decs,
-		Promotions:    proms,
-		Revocations:   revs,
-		Quarantines:   quars,
+		SchemaVersion:  "1.0.0",
+		ExportedAt:     time.Now().UTC(),
+		Decisions:      decs,
+		Promotions:     proms,
+		Revocations:    revs,
+		Quarantines:    quars,
+		Authorizations: auths,
+		Consumptions:   cons,
 	}
 	return json.MarshalIndent(backup, "", "  ")
 }
@@ -283,7 +313,7 @@ func (s *SQLStore) Restore(data []byte) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec("DELETE FROM decisions; DELETE FROM promotions; DELETE FROM revocations; DELETE FROM quarantines;"); err != nil {
+	if _, err := tx.Exec("DELETE FROM authorization_consumptions; DELETE FROM execution_authorizations; DELETE FROM decisions; DELETE FROM promotions; DELETE FROM revocations; DELETE FROM quarantines;"); err != nil {
 		return err
 	}
 	for _, d := range backup.Decisions {
@@ -307,5 +337,70 @@ func (s *SQLStore) Restore(data []byte) error {
 			return err
 		}
 	}
+	if err := restoreAuthorizations(tx, backup); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func (s *SQLStore) exportAuthorizations() ([]Authorization, []Consumption, error) {
+	rows, err := s.db.Query(authSelect + " ORDER BY issued_at ASC")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var auths []Authorization
+	for rows.Next() {
+		a, err := scanAuth(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		auths = append(auths, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	crows, err := s.db.Query(`SELECT authorization_id, attempt_id, run_id, use_number, consumed_at, consumed_by, completed_at, result, receipt_digest FROM authorization_consumptions ORDER BY consumed_at ASC`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer crows.Close()
+	var cons []Consumption
+	for crows.Next() {
+		var c Consumption
+		var completed sql.NullTime
+		var result, receipt sql.NullString
+		if err := crows.Scan(&c.AuthorizationID, &c.AttemptID, &c.RunID, &c.UseNumber, &c.ConsumedAt, &c.ConsumedBy, &completed, &result, &receipt); err != nil {
+			return nil, nil, err
+		}
+		c.ConsumedAt = c.ConsumedAt.UTC()
+		if completed.Valid {
+			t := completed.Time.UTC()
+			c.CompletedAt = &t
+		}
+		c.Result, c.ReceiptDigest = result.String, receipt.String
+		cons = append(cons, c)
+	}
+	return auths, cons, crows.Err()
+}
+
+func restoreAuthorizations(tx *sql.Tx, b BackupData) error {
+	for _, a := range b.Authorizations {
+		cmds, _ := json.Marshal(a.Commands)
+		if _, err := tx.Exec(`INSERT INTO execution_authorizations (id, decision_id, artifact_digest, environment, tenant, run_id, task_id, commands, max_uses, issued_at, expires_at, issued_by, envelope)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, a.ID, a.DecisionID, a.ArtifactDigest, a.Environment, a.Tenant, a.RunID, a.TaskID, string(cmds), a.MaxUses, a.IssuedAt.UTC(), a.ExpiresAt.UTC(), a.IssuedBy, string(a.Envelope)); err != nil {
+			return err
+		}
+	}
+	for _, c := range b.Consumptions {
+		var completed any
+		if c.CompletedAt != nil {
+			completed = c.CompletedAt.UTC()
+		}
+		if _, err := tx.Exec(`INSERT INTO authorization_consumptions (authorization_id, attempt_id, run_id, use_number, consumed_at, consumed_by, completed_at, result, receipt_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			c.AuthorizationID, c.AttemptID, c.RunID, c.UseNumber, c.ConsumedAt.UTC(), c.ConsumedBy, completed, c.Result, c.ReceiptDigest); err != nil {
+			return err
+		}
+	}
+	return nil
 }

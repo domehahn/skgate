@@ -1,0 +1,107 @@
+// Package testutil builds signed skil security evidence and keys for tests. It is imported by tests only.
+package testutil
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/domehahn/skgate/internal/crypto/attestation"
+)
+
+const EvidencePayloadType = "application/vnd.skil.security-evidence.v1+json"
+
+// Evidence mirrors skil's SecurityEvidenceV1 JSON (internal/evidence/v1.go) field for field.
+type Evidence struct {
+	SchemaVersion   string `json:"schema_version"`
+	Provider        string `json:"provider"`
+	ProviderVersion string `json:"provider_version"`
+	Subject         struct {
+		Digest       string `json:"digest"`
+		ArtifactType string `json:"artifact_type"`
+		Name         string `json:"name,omitempty"`
+		Version      string `json:"version,omitempty"`
+		TreeDigest   string `json:"tree_digest,omitempty"`
+	} `json:"subject"`
+	Scan struct {
+		Status        string `json:"status"`
+		Verdict       string `json:"verdict"`
+		CriticalCount int    `json:"critical_count"`
+		HighCount     int    `json:"high_count"`
+		MediumCount   int    `json:"medium_count"`
+		LowCount      int    `json:"low_count"`
+	} `json:"scan"`
+	Verification struct {
+		DeclaredVsObservedMatch bool     `json:"declared_vs_observed_match"`
+		Mismatches              []string `json:"mismatches"`
+	} `json:"verification"`
+	Assurance struct {
+		ClosureState               string  `json:"closure_state"`
+		CompletenessClassification string  `json:"completeness_classification"`
+		CompletionRatio            float64 `json:"completion_ratio"`
+	} `json:"assurance"`
+	Capabilities []string `json:"capabilities"`
+	Risk         struct {
+		TrustScore float64 `json:"trust_score"`
+		TrustLevel string  `json:"trust_level"`
+	} `json:"risk"`
+	Complete       bool      `json:"complete"`
+	IssuedAt       time.Time `json:"issued_at"`
+	ExpiresAt      time.Time `json:"expires_at,omitempty"`
+	EvidenceDigest string    `json:"evidence_digest"`
+}
+
+// Clean returns passing, complete evidence for digest, issued at now and valid for 24h.
+func Clean(digest string, now time.Time) Evidence {
+	var e Evidence
+	e.SchemaVersion, e.Provider, e.ProviderVersion = "1.0", "skil", "0.6.0"
+	e.Subject.Digest, e.Subject.ArtifactType = digest, "compiled-skill"
+	e.Scan.Status, e.Scan.Verdict = "PASS", "CLEAR"
+	e.Assurance.ClosureState, e.Assurance.CompletenessClassification, e.Assurance.CompletionRatio = "SAFE", "FULL", 1
+	e.Capabilities = []string{"filesystem_read"}
+	e.Risk.TrustLevel = "UNVERIFIED"
+	e.Complete = true
+	e.IssuedAt, e.ExpiresAt = now.UTC().Truncate(time.Second), now.UTC().Truncate(time.Second).Add(24*time.Hour)
+	e.EvidenceDigest = "sha256:" + strings.Repeat("e", 64)
+	return e
+}
+
+// Sign signs the evidence as skil does: Ed25519 over the DSSE PAE of the exact payload bytes.
+func Sign(ev Evidence, priv ed25519.PrivateKey, keyID string) *attestation.DSSEEnvelope {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		panic(err)
+	}
+	return SignRaw(EvidencePayloadType, raw, priv, keyID)
+}
+
+// SignRaw signs arbitrary payload bytes under a payload type.
+func SignRaw(payloadType string, raw []byte, priv ed25519.PrivateKey, keyID string) *attestation.DSSEEnvelope {
+	sig := ed25519.Sign(priv, attestation.PAE(payloadType, raw))
+	return &attestation.DSSEEnvelope{PayloadType: payloadType, Payload: base64.StdEncoding.EncodeToString(raw), Signatures: []attestation.DSSESignature{{KeyID: keyID, Sig: base64.StdEncoding.EncodeToString(sig)}}}
+}
+
+// Key returns a fresh Ed25519 key pair and the policy entry that trusts it.
+func Key(t testing.TB, id string) (ed25519.PrivateKey, attestation.TrustedKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(pub)
+	return priv, attestation.TrustedKey{ID: id, Purpose: attestation.PurposeEvidenceProvider, Algorithm: attestation.AlgEd25519, PublicKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))}
+}
+
+// KeyFor is Key with an explicit purpose.
+func KeyFor(t testing.TB, id, purpose string) (ed25519.PrivateKey, attestation.TrustedKey) {
+	t.Helper()
+	priv, k := Key(t, id)
+	k.Purpose = purpose
+	return priv, k
+}

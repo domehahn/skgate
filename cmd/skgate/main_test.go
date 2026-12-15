@@ -22,7 +22,8 @@ func TestCLIPolicyValidate(t *testing.T) {
   "environments": ["production"],
   "assurance": {
     "provider": "skil",
-    "minimum_version": "0.6.0"
+    "minimum_version": "0.6.0",
+    "allow_unsigned_evidence": true
   },
   "signatures": {
     "required": false,
@@ -62,7 +63,8 @@ func TestCLIEvaluateQuarantineInventoryFlow(t *testing.T) {
   "environments": ["production"],
   "assurance": {
     "provider": "skil",
-    "minimum_version": "0.6.0"
+    "minimum_version": "0.6.0",
+    "allow_unsigned_evidence": true
   },
   "signatures": { "required": false, "trusted_identities": [] },
   "capabilities": { "deny": [], "approval_required": [] },
@@ -129,5 +131,76 @@ func TestCLIUnknownCommand(t *testing.T) {
 	err := run([]string{"unknown-cmd"})
 	if err == nil || !strings.Contains(err.Error(), "unknown command") {
 		t.Fatalf("expected unknown command error, got %v", err)
+	}
+}
+
+func TestListenAddressPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		addr            string
+		prod, allow, ok bool
+	}{
+		{"127.0.0.1:8081", false, false, true},
+		{"[::1]:8081", false, false, true},
+		{"localhost:8081", false, false, true},
+		{":8081", false, false, false},
+		{"0.0.0.0:8081", false, false, false},
+		{"192.168.1.5:8081", false, false, false},
+		{"0.0.0.0:8081", false, true, true},
+		{":8081", true, false, true},
+		{"nonsense", false, false, false},
+	} {
+		err := checkListenAddr(tc.addr, tc.prod, tc.allow)
+		if (err == nil) != tc.ok {
+			t.Errorf("%+v: err=%v", tc, err)
+		}
+	}
+}
+
+func TestServeRefusesWithoutTokenAndProductionWithoutKey(t *testing.T) {
+	dir := t.TempDir()
+	pol := filepath.Join(dir, "p.json")
+	_ = os.WriteFile(pol, []byte(`{"schema_version":"1.0.0","name":"p","environments":["production"],"assurance":{"provider":"skil","minimum_version":"0.6.0","allow_unsigned_evidence":true},"signatures":{"required":false,"trusted_identities":[]},"capabilities":{"deny":[],"approval_required":[]},"provenance":{"required":false},"risk":{"maximum":"low"},"runtime":{"timeout_seconds":1,"max_output_bytes":1}}`), 0o600)
+	t.Setenv("SKGATE_API_TOKEN", "")
+	if err := run([]string{"serve", "--policy", pol, "--data-dir", dir}); err == nil || !strings.Contains(err.Error(), "SKGATE_API_TOKEN") {
+		t.Fatalf("dev mode without a token must refuse to start: %v", err)
+	}
+	t.Setenv("SKGATE_API_TOKEN", "short")
+	if err := run([]string{"serve", "--policy", pol, "--data-dir", dir}); err == nil {
+		t.Fatal("a short token must be refused")
+	}
+	t.Setenv("SKGATE_API_TOKEN", "0123456789abcdef0123")
+	if err := run([]string{"serve", "--policy", pol, "--data-dir", dir, "--addr", ":0"}); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("non-loopback without the explicit flag must refuse: %v", err)
+	}
+	if err := run([]string{"serve", "--production", "--policy", pol, "--data-dir", dir, "--addr", "127.0.0.1:0"}); err == nil || !strings.Contains(err.Error(), "allow_unsigned_evidence") {
+		t.Fatalf("production must refuse allow_unsigned_evidence: %v", err)
+	}
+}
+
+func TestEvaluateRejectsLegacyApprovalsAndUnknownClaims(t *testing.T) {
+	dir := t.TempDir()
+	pol := filepath.Join(dir, "p.json")
+	_ = os.WriteFile(pol, []byte(`{"schema_version":"1.0.0","name":"p","environments":["production"],"assurance":{"provider":"skil","minimum_version":"0.6.0","allow_unsigned_evidence":true},"signatures":{"required":false,"trusted_identities":[]},"capabilities":{"deny":[],"approval_required":[]},"provenance":{"required":false},"risk":{"maximum":"low"},"runtime":{"timeout_seconds":1,"max_output_bytes":1}}`), 0o600)
+	in := filepath.Join(dir, "r.json")
+	_ = os.WriteFile(in, []byte(`{"subject":{"name":"a","version":"1","digest":"sha256:`+strings.Repeat("1", 64)+`"},"environment":"production","evidence":{"subject_digest":"sha256:`+strings.Repeat("1", 64)+`"},"approvals":["x"]}`), 0o600)
+	if err := run([]string{"evaluate", "--policy", pol, "--input", in, "--data-dir", dir}); err == nil {
+		t.Fatal("approvals string list accepted")
+	}
+	if err := run([]string{"promote", "--by", "alice", "--decision-id", "x", "--digest", "d", "--env", "e", "--data-dir", dir}); err == nil {
+		t.Fatal("--by must not exist: the audit identity is not chosen on the command line")
+	}
+}
+
+func TestKeygenAndReassessNeverInventEvidence(t *testing.T) {
+	dir := t.TempDir()
+	priv, pub := filepath.Join(dir, "k"), filepath.Join(dir, "k.pub")
+	if err := run([]string{"keygen", "--out", priv, "--pub-out", pub}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(priv); st.Mode().Perm() != 0o600 {
+		t.Fatalf("private key mode %o", st.Mode().Perm())
+	}
+	if err := run([]string{"keygen", "--out", priv, "--pub-out", pub}); err == nil {
+		t.Fatal("keygen overwrote an existing key")
 	}
 }

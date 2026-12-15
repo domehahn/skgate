@@ -1,23 +1,21 @@
 {
   "subject": {
-    "name": "example-skill",
+    "name": "demo",
     "version": "1.0.0",
-    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "digest": "sha256:b7b92570ee63c1fea10242e21163dab65030b2e9081a53fb63106cc29db3e31a"
   },
   "environment": "production",
   "evidence": {
-    "schema_version": "1.0.0",
-    "subject_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "provider": "skil",
-    "provider_version": "0.6.0",
-    "completed_at": "2026-09-09T12:00:00Z",
-    "complete": true,
-    "passed": true,
-    "signature_verified": true,
-    "signer_identity": "trusted-ci",
-    "provenance_verified": true,
-    "risk": "low",
-    "capabilities": ["filesystem_read"]
-  },
-  "approvals": []
+    "subject_digest": "sha256:b7b92570ee63c1fea10242e21163dab65030b2e9081a53fb63106cc29db3e31a",
+    "security_evidence": {
+      "payloadType": "application/vnd.skil.security-evidence.v1+json",
+      "payload": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMCIsInByb3ZpZGVyIjoic2tpbCIsInByb3ZpZGVyX3ZlcnNpb24iOiIwLjEuMCIsInN1YmplY3QiOnsiZGlnZXN0Ijoic2hhMjU2OmI3YjkyNTcwZWU2M2MxZmVhMTAyNDJlMjExNjNkYWI2NTAzMGIyZTkwODFhNTNmYjYzMTA2Y2MyOWRiM2UzMWEiLCJhcnRpZmFjdF90eXBlIjoiY29tcGlsZWQtc2tpbGwiLCJuYW1lIjoiZGVtbyIsInZlcnNpb24iOiIxLjAuMCJ9LCJzY2FuIjp7InN0YXR1cyI6IlBBU1MiLCJ2ZXJkaWN0IjoiQ0xFQVIiLCJjcml0aWNhbF9jb3VudCI6MCwiaGlnaF9jb3VudCI6MCwibWVkaXVtX2NvdW50IjowLCJsb3dfY291bnQiOjB9LCJ2ZXJpZmljYXRpb24iOnsiZGVjbGFyZWRfdnNfb2JzZXJ2ZWRfbWF0Y2giOmZhbHNlLCJtaXNtYXRjaGVzIjpbInZlcmlmaWNhdGlvbiBldmlkZW5jZSB1bmF2YWlsYWJsZSBpbiBzY2FuIHJlc3VsdCJdfSwiYXNzdXJhbmNlIjp7ImNsb3N1cmVfc3RhdGUiOiJVTktOT1dOIiwiY29tcGxldGVuZXNzX2NsYXNzaWZpY2F0aW9uIjoiUEFSVElBTCIsImNvbXBsZXRpb25fcmF0aW8iOjF9LCJjYXBhYmlsaXRpZXMiOltdLCJyaXNrIjp7InRydXN0X3Njb3JlIjowLCJ0cnVzdF9sZXZlbCI6IlVOVkVSSUZJRUQifSwiY29tcGxldGUiOmZhbHNlLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE0VDEyOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE1VDEyOjAwOjAwWiIsImV2aWRlbmNlX2RpZ2VzdCI6InNoYTI1NjpmNzQwZDM4YWQ3Y2E2ZDA2NDJiMmFiMjE5MGE4NzhlZGI4OWJiYzBiMjBkMjFlYTUzMjc2MWJhNzAwODlhNGExIn0=",
+      "signatures": [
+        {
+          "keyid": "sha256:65b60673d6ed884bf01c2c222d82ada0740f29ac3355d6a925c81f17f47a27b8",
+          "sig": "tu5/jGi8825celREsU/0CWhIk+so8RFqHKtVRYpY+dJuEvgprv/WOut8ovtUIwpKlq5aP1bzm5ih0PTzjg/pAA=="
+        }
+      ]
+    }
+  }
 }

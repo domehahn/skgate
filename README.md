@@ -47,8 +47,8 @@ skgate policy validate --policy examples/production-policy.json
 skgate evaluate --policy examples/production-policy.json --input examples/evaluation.json
 
 # Manage Skill Lifecycle (Promotions & Revocations)
-skgate promote --digest sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --env production --by admin --reason "Release candidate approved"
-skgate revoke --digest sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --env production --by security-team --reason "CVE-2026-9999 emergency revocation"
+skgate promote --digest sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --env production --reason "Release candidate approved"
+skgate revoke --digest sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --env production --reason "CVE-2026-9999 emergency revocation"
 
 # View Active State
 skgate promotions --env production
@@ -68,8 +68,30 @@ Start the production HTTP admission server:
 
 ```bash
 export SKGATE_API_TOKEN='your-production-bearer-token'
-skgate serve --policy examples/production-policy.json --production --addr :8081 --data-dir ./data
+skgate keygen --out decision.key --pub-out decision.key.pub        # decision key; the .pub file is skrun's --skgate-key-file
+skgate serve --policy examples/production-policy.json --production --decision-key-file decision.key --addr 127.0.0.1:8081 --data-dir ./data
 ```
+
+Every request needs `Authorization: Bearer ...` (no header is a 401 in every mode); `SKGATE_API_TOKEN` (16+ characters) is required to start in every
+mode. A non-production server listens on loopback only unless `--allow-non-loopback` is given. Audit identities (`revoked_by`, `promoted_by`,
+`quarantined_by`, `requested_by`) come from the authenticated caller, never from the request body.
+
+### Evidence, approvals, and the decision for skrun
+
+* Assurance facts (passed, complete, risk, capabilities, provider, timestamps) are derived from a **signed skil `SecurityEvidenceV1` envelope**
+  verified against the `signatures.trusted_keys` whose `purpose` is `evidence-provider` (a key trusted for another purpose is refused);
+  request-body claims are ignored or, if stated, must match (mismatch = DENY). No signed evidence = DENY.
+  See [docs/EVIDENCE_AND_IDENTITY.md](docs/EVIDENCE_AND_IDENTITY.md).
+* Every trusted key has exactly one `purpose` (`evidence-provider`, `builder`, `approver`) and an optional scope (environments, tenants,
+  artifact namespaces). **Breaking:** policies whose keys have no purpose do not load; see [docs/MIGRATION.md](docs/MIGRATION.md) and run
+  `skgate policy validate --dir <tree>`.
+* Approvals are signed records by `approver` keys (`capabilities.approver_keys` or `trusted_keys` with that purpose); a string list never approves.
+* Every ALLOW from signed evidence carries `signed_decision`, a **Decision Contract v1** envelope (Ed25519 over the raw payload bytes) that
+  `skrun` can verify, but that **admission decision authorizes no execution**. A run needs an **execution authorization**
+  (`POST /api/v1/execution-authorizations`: per run, short expiry, counted use), which `skrun exec --production` consumes atomically at skgate
+  (`POST .../{id}/consume`) before it starts anything. `GET /api/v1/decisions/{id}/status?nonce=` returns a signed, nonce-bound answer.
+  Roles: `SKGATE_RUNNER_TOKEN` (consume, status, complete) and `SKGATE_AUTHORIZER_TOKEN` (issue) are separate from `SKGATE_API_TOKEN` (admin).
+  See [docs/DECISION_CONTRACT.md](docs/DECISION_CONTRACT.md), [docs/SECURITY_REVIEW_PR5.md](docs/SECURITY_REVIEW_PR5.md).
 
 ### Endpoints
 
@@ -81,6 +103,7 @@ skgate serve --policy examples/production-policy.json --production --addr :8081 
 | `/api/v1/revocations` | `POST` | `admin` | Emergency revoke skill artifact digest |
 | `/api/v1/revocations` | `GET` | `viewer` / `admin` | List active environment revocations |
 | `/api/v1/decisions` | `GET` | `auditor` / `admin` | Retrieve historical admission audit records |
+| `/api/v1/decisions/{id}/status` | `GET` | any authenticated role | Revocation / expiry re-check of an issued decision |
 | `/healthz` | `GET` | *Public* | Liveness probe |
 | `/readyz` | `GET` | *Public* | Readiness probe |
 | `/metrics` | `GET` | *Public* | Prometheus-compatible evaluation metrics |

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 )
 
 const SchemaVersion = "1.0.0"
+
+var sha256Pin = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 type Policy struct {
 	SchemaVersion string           `json:"schema_version"`
@@ -31,6 +35,27 @@ type AssurancePolicy struct {
 	MinimumVersion  string `json:"minimum_version"`
 	MaximumAge      string `json:"maximum_age"`
 	RequireComplete bool   `json:"require_complete"`
+	// AllowUnsignedEvidence is a TEST-ONLY switch: the assurance claims (passed, complete, risk, capabilities, provider, completed_at) are then
+	// taken from the request body instead of signed evidence. Decisions made this way are never signed for skrun, and the server refuses to
+	// start with this set when run with --production.
+	AllowUnsignedEvidence bool `json:"allow_unsigned_evidence,omitempty"`
+	// RequireTreeDigest refuses evidence whose signed payload carries no subject.tree_digest: the digest of the unpacked package that skrun binds
+	// (S-18). Without it a package can be admitted but never run by skrun.
+	RequireTreeDigest bool `json:"require_tree_digest,omitempty"`
+	// ReviewRequiresApproval makes a skil REVIEW verdict (findings that need a human look, no BLOCK) an approval case instead of a DENY: the
+	// decision is REVIEW_REQUIRED unless a valid signed approval for the capability ReviewApprovalCapability is present (S-19). Completeness is
+	// unaffected: require_complete still applies. BLOCK/FAIL verdicts and an UNSAFE closure are never approvable.
+	ReviewRequiresApproval bool `json:"review_requires_approval,omitempty"`
+}
+
+// ReviewApprovalCapability is the capability name a signed approval must carry to accept a REVIEW verdict.
+const ReviewApprovalCapability = "accept-review-verdict"
+
+// ExecutablePin pins one authorized command to a resolved binary. Path must be absolute and symlink-free (what filepath.EvalSymlinks returns);
+// SHA256 (sha256:<hex>) is the digest of the binary. skrun refuses to run when its own resolution differs.
+type ExecutablePin struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 type SignaturePolicy struct {
@@ -45,6 +70,9 @@ type SignaturePolicy struct {
 type CapabilityPolicy struct {
 	Deny             []string `json:"deny"`
 	ApprovalRequired []string `json:"approval_required"`
+	// ApproverKeys are the reviewed keys whose signed approval records can satisfy approval_required. They must be distinct from the
+	// evidence keys (signatures.trusted_keys): whoever produces evidence cannot approve its own capabilities.
+	ApproverKeys []attestation.TrustedKey `json:"approver_keys,omitempty"`
 }
 
 type ProvenancePolicy struct {
@@ -63,6 +91,10 @@ type RuntimePolicy struct {
 	AllowNetwork        bool     `json:"allow_network"`
 	TimeoutSeconds      int      `json:"timeout_seconds"`
 	MaxOutputBytes      int64    `json:"max_output_bytes"`
+	// Executables pins command basenames (allowed_commands) to a resolved binary; the pins are copied into the execution authorization.
+	Executables map[string]ExecutablePin `json:"executables,omitempty"`
+	// RequireExecutablePins refuses to issue an execution authorization for a command without a pin.
+	RequireExecutablePins bool `json:"require_executable_pins,omitempty"`
 }
 
 func Load(path string) (Policy, error) {
@@ -113,15 +145,8 @@ func (p Policy) Validate() error {
 	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
 		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
 	}
-	seen := map[string]bool{}
-	for _, k := range p.Signatures.TrustedKeys {
-		if k.ID == "" || seen[k.ID] {
-			return fmt.Errorf("signatures.trusted_keys: key ids must be non-empty and unique")
-		}
-		seen[k.ID] = true
-		if k.Algorithm != attestation.AlgEd25519 && k.Algorithm != attestation.AlgECDSAP256 {
-			return fmt.Errorf("signatures.trusted_keys[%s]: unsupported algorithm %q", k.ID, k.Algorithm)
-		}
+	if err := p.validateKeys(); err != nil {
+		return err
 	}
 	if p.Runtime.TimeoutSeconds <= 0 {
 		return fmt.Errorf("runtime.timeout_seconds must be > 0")
@@ -129,7 +154,128 @@ func (p Policy) Validate() error {
 	if p.Runtime.MaxOutputBytes <= 0 {
 		return fmt.Errorf("runtime.max_output_bytes must be > 0")
 	}
+	for name, pin := range p.Runtime.Executables {
+		if !slices.Contains(p.Runtime.AllowedCommands, name) {
+			return fmt.Errorf("runtime.executables[%s]: not an allowed command", name)
+		}
+		if !strings.HasPrefix(pin.Path, "/") || strings.Contains(pin.Path, "..") || filepath.Base(pin.Path) == "" {
+			return fmt.Errorf("runtime.executables[%s]: path must be an absolute, resolved path", name)
+		}
+		if pin.SHA256 != "" && !sha256Pin.MatchString(pin.SHA256) {
+			return fmt.Errorf("runtime.executables[%s]: sha256 must be sha256:<64 hex>", name)
+		}
+	}
+	if p.Runtime.RequireExecutablePins {
+		for _, c := range p.Runtime.AllowedCommands {
+			if _, ok := p.Runtime.Executables[c]; !ok {
+				return fmt.Errorf("runtime.require_executable_pins: allowed command %q has no runtime.executables pin", c)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateProduction adds the checks that only hold in production: no test-only switches.
+func (p Policy) ValidateProduction() error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p.Assurance.AllowUnsignedEvidence {
+		return fmt.Errorf("assurance.allow_unsigned_evidence is test-only and refused in production")
+	}
 	return nil
 }
 
 func (p Policy) SupportsEnvironment(env string) bool { return slices.Contains(p.Environments, env) }
+
+// ApproverSet is every key allowed to sign approvals: capabilities.approver_keys (always purpose approver) and trusted_keys with purpose approver.
+func (p Policy) ApproverSet() []attestation.TrustedKey {
+	var out []attestation.TrustedKey
+	for _, k := range p.Capabilities.ApproverKeys {
+		k.Purpose = attestation.PurposeApprover
+		out = append(out, k)
+	}
+	for _, k := range p.Signatures.TrustedKeys {
+		if k.Purpose == attestation.PurposeApprover {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// validateKeys enforces the key authority model: every trusted key has exactly one known purpose, ids and key material are unique across all
+// key lists (one key, one purpose, one role), scopes only name environments the policy serves, and signed evidence needs an evidence-provider.
+func (p Policy) validateKeys() error {
+	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
+		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
+	}
+	ids := map[string]bool{}
+	material := map[string]string{}
+	check := func(where string, k attestation.TrustedKey, implicit string) error {
+		if k.ID == "" || ids[k.ID] {
+			return fmt.Errorf("%s: key ids must be non-empty and unique across signatures.trusted_keys and capabilities.approver_keys (%q)", where, k.ID)
+		}
+		ids[k.ID] = true
+		purpose := k.Purpose
+		if implicit != "" {
+			if purpose != "" && purpose != implicit {
+				return fmt.Errorf("%s[%s]: purpose must be %q here, got %q", where, k.ID, implicit, purpose)
+			}
+			purpose = implicit
+		}
+		if purpose == "" {
+			return fmt.Errorf("%s[%s]: missing \"purpose\" (one of %s, %s, %s): a valid signature does not by itself entitle a key to judge evidence; see docs/MIGRATION.md",
+				where, k.ID, attestation.PurposeEvidenceProvider, attestation.PurposeBuilder, attestation.PurposeApprover)
+		}
+		if !attestation.ValidPurpose(purpose) {
+			return fmt.Errorf("%s[%s]: unknown purpose %q", where, k.ID, purpose)
+		}
+		if k.Algorithm != attestation.AlgEd25519 && k.Algorithm != attestation.AlgECDSAP256 {
+			return fmt.Errorf("%s[%s]: unsupported algorithm %q", where, k.ID, k.Algorithm)
+		}
+		m, err := k.Material()
+		if err != nil {
+			return fmt.Errorf("%s[%s]: %w", where, k.ID, err)
+		}
+		if prev, dup := material[string(m)]; dup {
+			return fmt.Errorf("%s[%s]: the same key material is already listed as %s: one key may hold one purpose only (separation of duties)", where, k.ID, prev)
+		}
+		material[string(m)] = where + "[" + k.ID + "] (" + purpose + ")"
+		if k.Scope != nil {
+			if len(k.Scope.Environments)+len(k.Scope.Tenants)+len(k.Scope.ArtifactNamespaces) == 0 {
+				return fmt.Errorf("%s[%s]: scope is present but empty; omit it for an unscoped key", where, k.ID)
+			}
+			for _, e := range k.Scope.Environments {
+				if !p.SupportsEnvironment(e) {
+					return fmt.Errorf("%s[%s]: scope names environment %q which the policy does not serve", where, k.ID, e)
+				}
+			}
+			for _, l := range [][]string{k.Scope.Tenants, k.Scope.ArtifactNamespaces} {
+				for _, v := range l {
+					if strings.TrimSpace(v) == "" {
+						return fmt.Errorf("%s[%s]: scope contains an empty entry", where, k.ID)
+					}
+				}
+			}
+		}
+		return nil
+	}
+	evidence := 0
+	for _, k := range p.Signatures.TrustedKeys {
+		if err := check("signatures.trusted_keys", k, ""); err != nil {
+			return err
+		}
+		if k.Purpose == attestation.PurposeEvidenceProvider {
+			evidence++
+		}
+	}
+	for _, k := range p.Capabilities.ApproverKeys {
+		if err := check("capabilities.approver_keys", k, attestation.PurposeApprover); err != nil {
+			return err
+		}
+	}
+	if !p.Assurance.AllowUnsignedEvidence && evidence == 0 {
+		return fmt.Errorf("signatures.trusted_keys needs at least one key with purpose %q: assurance evidence is only accepted as signed skil evidence from an evidence provider", attestation.PurposeEvidenceProvider)
+	}
+	return nil
+}

@@ -1,25 +1,49 @@
 {
   "schema_version": "1.0.0",
   "name": "production",
-  "environments": ["production"],
+  "environments": [
+    "production"
+  ],
   "assurance": {
     "provider": "skil",
-    "minimum_version": "0.6.0",
+    "minimum_version": "0.1.0",
     "maximum_age": "168h",
-    "require_complete": true
+    "require_complete": false
   },
   "signatures": {
-    "required": true,
-    "trusted_identities": ["trusted-ci"]
+    "required": false,
+    "trusted_identities": [],
+    "trusted_keys": [
+      {
+        "id": "sha256:65b60673d6ed884bf01c2c222d82ada0740f29ac3355d6a925c81f17f47a27b8",
+        "purpose": "evidence-provider",
+        "algorithm": "ed25519",
+        "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=\n-----END PUBLIC KEY-----\n"
+      }
+    ]
   },
   "capabilities": {
-    "deny": ["arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"],
-    "approval_required": ["filesystem_write", "external_api"]
+    "deny": [
+      "arbitrary_shell",
+      "unrestricted_network",
+      "unrestricted_secret_access"
+    ],
+    "approval_required": [
+      "filesystem_write",
+      "external_api"
+    ]
   },
-  "provenance": {"required": true},
-  "risk": {"maximum": "medium"},
+  "provenance": {
+    "required": false
+  },
+  "risk": {
+    "maximum": "medium"
+  },
   "runtime": {
-    "allowed_commands": ["git", "go"],
+    "allowed_commands": [
+      "git",
+      "go"
+    ],
     "allowed_secrets": [],
     "allow_workspace_write": false,
     "allow_network": false,
