@@ -191,6 +191,28 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	if e.Policy.Assurance.RequireComplete && !a.Complete {
 		deny("SKGATE-ASSURANCE-INCOMPLETE", "required assurance evidence is incomplete")
 	}
+	if e.Policy.Assurance.RequireEvaluation || req.Evidence.VerifiedEvaluation != nil {
+		switch {
+		case req.Evidence.VerifiedEvaluation == nil:
+			deny("SKGATE-EVALUATION-MISSING", "policy requires a signed verified evaluation (skeval, key purpose evaluation-verifier); none was presented")
+		case !a.Signed:
+			deny("SKGATE-EVALUATION-UNBOUND", "a verified evaluation counts only together with valid signed evidence that carries the tree digest")
+		default:
+			res, code, derr := DeriveEvaluation(e.Verifier, *req.Evidence.VerifiedEvaluation, e.Policy, req.Subject.Digest, a.TreeDigest, a.SubjectName, req.Environment, req.Tenant, now)
+			switch {
+			case derr != nil:
+				deny(code, derr.Error())
+			case res.Check == EvaluationSkipped:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-INCOMPLETE", "the verified evaluation did not execute every required case with sufficient coverage")
+			case res.Check == EvaluationFailed:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-FAILED", "the verified evaluation is complete and negative: the skill did not pass its evaluation")
+			default:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+			}
+		}
+	}
 	if e.Policy.Assurance.RequireTreeDigest && a.TreeDigest == "" {
 		deny("SKGATE-EVIDENCE-TREE-DIGEST-MISSING", "policy requires the signed evidence to carry subject.tree_digest (the digest of the unpacked package skrun binds)")
 	}

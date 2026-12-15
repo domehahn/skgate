@@ -152,6 +152,16 @@ paths:
         "200": {description: Already issued for this run, same request}
         "403": {description: Refused}
         "409": {description: Conflict}
+  /api/v1/evaluation-authorizations:
+    post:
+      summary: Issue a single-use execution authorization for ONE evaluation run in an assurance-* environment (role evaluation-issuer or admin; assurance mode only)
+      description: Body {RunID, TaskID?, ArtifactDigest (tree digest), PackageDigest?, Command (pinned in policy.evaluation.executables), WorkspaceWrite, TimeoutSeconds, MaxOutputBytes} (the member names of skeval's sandbox.IssueRequest). 200 with {authorization_id, existing?, signed_authorization} for a new and a repeated identical request; max_uses 1, no network, no secrets, pinned command, bound to the tree/package digest. No admission decision is stored or signed. 404 when policy.evaluation is not configured, 403 for a command that is not pinned, a revoked artifact or a writable workspace the policy does not allow, 409 when the run already has a different authorization. Consume, status and complete use the execution-authorization routes (status of the eval-<id> decision id).
+      responses:
+        "200": {description: Issued or already issued for this run}
+        "400": {description: Invalid request}
+        "403": {description: Refused}
+        "404": {description: Assurance mode is not enabled}
+        "409": {description: Conflict}
   /api/v1/execution-authorizations/{id}/consume:
     post:
       summary: Atomically consume one run attempt (role runner or admin)

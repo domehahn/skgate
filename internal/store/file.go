@@ -226,7 +226,8 @@ func (fs *FileStore) GetRevocations(env string) ([]Revocation, error) {
 }
 
 func (fs *FileStore) IsRevoked(digest, env string) (bool, error) {
-	revs, err := fs.GetRevocations(env)
+	// All revocations, not those filtered to env: a revocation without an environment applies to every environment (as in SQLStore.IsRevoked).
+	revs, err := fs.GetRevocations("")
 	if err != nil {
 		return false, err
 	}
@@ -273,7 +274,7 @@ func (fs *FileStore) GetQuarantines(env string) ([]Quarantine, error) {
 }
 
 func (fs *FileStore) IsQuarantined(digest, env string) (bool, error) {
-	quars, err := fs.GetQuarantines(env)
+	quars, err := fs.GetQuarantines("")
 	if err != nil {
 		return false, err
 	}

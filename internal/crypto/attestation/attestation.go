@@ -95,7 +95,7 @@ type TrustedKey struct {
 	NotBefore string `json:"not_before,omitempty"`
 	NotAfter  string `json:"not_after,omitempty"`
 	// Purpose says what this key may vouch for. A valid signature proves who signed, not that the signer may judge the content: evidence is only
-	// accepted from "evidence-provider" keys, in-toto provenance/signature statements from "builder" keys, approvals from "approver" keys. A key
+	// accepted from "evidence-provider" keys, in-toto provenance/signature statements from "builder" keys, approvals from "approver" keys, verified evaluations from "evaluation-verifier" keys. A key
 	// has exactly one purpose and the same key material may not appear under two purposes (policy validation).
 	Purpose string `json:"purpose"`
 	// Scope optionally narrows where the key is authoritative (empty = everywhere, which a reviewer must consciously accept).
@@ -107,11 +107,14 @@ const (
 	PurposeEvidenceProvider = "evidence-provider"
 	PurposeBuilder          = "builder"
 	PurposeApprover         = "approver"
+	// PurposeEvaluationVerifier is the key of skeval's independent verifier: the only key that may sign a Verified Evaluation
+	// (application/vnd.skeval.verified-evaluation.v1+json). It is never an evidence, decision or approval key.
+	PurposeEvaluationVerifier = "evaluation-verifier"
 )
 
 // ValidPurpose reports whether p is a known key purpose.
 func ValidPurpose(p string) bool {
-	return p == PurposeEvidenceProvider || p == PurposeBuilder || p == PurposeApprover
+	return p == PurposeEvidenceProvider || p == PurposeBuilder || p == PurposeApprover || p == PurposeEvaluationVerifier
 }
 
 // KeyScope restricts a key to environments, tenants and artifact namespaces (a subject name equal to a namespace or below "<namespace>/").

@@ -28,6 +28,9 @@ const (
 	RoleAuthorizer Role = "authorizer"
 	// RoleRunner is the runtime (skrun): it may consume authorizations and read signed status answers, nothing else.
 	RoleRunner Role = "runner"
+	// RoleEvaluationIssuer may request single-use evaluation execution authorizations in assurance mode (POST /api/v1/evaluation-authorizations).
+	// It cannot evaluate, issue production execution authorizations, revoke or promote, and the production authorizer cannot issue evaluations.
+	RoleEvaluationIssuer Role = "evaluation-issuer"
 )
 
 type JWTHeader struct {

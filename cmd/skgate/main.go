@@ -811,7 +811,7 @@ func buildAuthenticator(adminToken, issuer, audience string, getenv func(string)
 	for _, t := range []struct {
 		env  string
 		role auth.Role
-	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}} {
+	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}, {"SKGATE_EVALUATION_ISSUER_TOKEN", auth.RoleEvaluationIssuer}} {
 		v := getenv(t.env)
 		if v == "" {
 			continue

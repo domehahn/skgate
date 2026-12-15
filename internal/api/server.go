@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -99,6 +100,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/execution-authorizations", s.requireRole(auth.RoleAuthorizer, http.HandlerFunc(s.issueAuthorization)))
 	mux.Handle("POST /api/v1/execution-authorizations/{id}/consume", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.consumeAuthorization)))
 	mux.Handle("POST /api/v1/execution-authorizations/{id}/complete", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.completeAuthorization)))
+
+	// Evaluation Issuer (assurance mode): single-use execution authorizations for an evaluation run, issued only to the evaluation-issuer role.
+	// Consume, complete and status are the routes above (runner role); they serve both kinds of authorization.
+	mux.Handle("POST /api/v1/evaluation-authorizations", s.requireRole(auth.RoleEvaluationIssuer, http.HandlerFunc(s.issueEvaluation)))
 
 	return securityHeaders(mux)
 }
@@ -190,6 +195,10 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.evaluator.Signer == nil {
 		writeErr(w, 503, "SKGATE-NO-DECISION-KEY", "no decision key configured: skgate cannot sign status answers")
+		return
+	}
+	if strings.HasPrefix(id, evalDecisionIDPrefix) {
+		s.evaluationStatus(w, id, nonce)
 		return
 	}
 	d, found, err := s.store.GetDecision(id)

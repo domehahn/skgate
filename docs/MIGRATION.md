@@ -143,3 +143,12 @@ anything. If an upgrade blocks a deployment:
    re-check refuse it within one re-check interval.
 4. Migration 3 is additive; leaving its tables in place on a rollback to a skgate that has no authorization API is harmless (the tables are not
    read). Do not drop them: they are the consumption ledger.
+
+## Evaluation Issuer and verified evaluations (additive, nothing breaks)
+
+* New key purpose `evaluation-verifier` (`signatures.trusted_keys`): the only purpose that may sign a skeval Verified Evaluation. It must not share key
+  material with any other purpose.
+* New optional policy members: `assurance.require_evaluation` (needs at least one `evaluation-verifier` key) and `evaluation` (assurance mode of the issuer:
+  `environment` `assurance-*`, pinned `executables`, limits). `assurance-*` can no longer appear in `environments`.
+* New role `evaluation-issuer` and token `SKGATE_EVALUATION_ISSUER_TOKEN` (distinct from every other token).
+* Existing policies and requests are unchanged. See [EVALUATION_ISSUER.md](EVALUATION_ISSUER.md).

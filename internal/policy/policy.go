@@ -28,7 +28,31 @@ type Policy struct {
 	Provenance    ProvenancePolicy `json:"provenance"`
 	Risk          RiskPolicy       `json:"risk"`
 	Runtime       RuntimePolicy    `json:"runtime"`
+	// Evaluation switches this skgate into assurance mode for evaluation runs (docs/EVALUATION_ISSUER.md). Absent: the evaluation endpoints are off.
+	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
 }
+
+// EvaluationPolicy configures the Evaluation Issuer: single-use execution authorizations that let skeval run ONE unadmitted artifact in an isolated
+// assurance environment. Nothing here can promote: the environment must be assurance-* and is never an admission environment.
+type EvaluationPolicy struct {
+	// Environment is the one assurance-* environment this issuer serves; it must not appear in policy.environments.
+	Environment string `json:"environment"`
+	// Executables pins the (only) commands an evaluation run may start, by basename, to the resolved binary skrun must execute. At least one; required.
+	Executables map[string]ExecutablePin `json:"executables"`
+	// MaxTimeoutSeconds and MaxOutputBytes bound what a caller may request (the request may ask for less).
+	MaxTimeoutSeconds int   `json:"max_timeout_seconds"`
+	MaxOutputBytes    int64 `json:"max_output_bytes"`
+	// AllowWorkspaceWrite lets a caller request a writable workspace. Default false.
+	AllowWorkspaceWrite bool `json:"allow_workspace_write,omitempty"`
+	// TTLSeconds is the validity of an issued authorization (default 600, at most 3600).
+	TTLSeconds int `json:"ttl_seconds,omitempty"`
+}
+
+// AssuranceEnvironmentPrefix is the mandatory name prefix of every evaluation environment.
+const AssuranceEnvironmentPrefix = "assurance-"
+
+// MaxEvaluationTTLSeconds is the longest validity of an evaluation authorization.
+const MaxEvaluationTTLSeconds = 3600
 
 type AssurancePolicy struct {
 	Provider        string `json:"provider"`
@@ -46,6 +70,10 @@ type AssurancePolicy struct {
 	// decision is REVIEW_REQUIRED unless a valid signed approval for the capability ReviewApprovalCapability is present (S-19). Completeness is
 	// unaffected: require_complete still applies. BLOCK/FAIL verdicts and an UNSAFE closure are never approvable.
 	ReviewRequiresApproval bool `json:"review_requires_approval,omitempty"`
+	// RequireEvaluation makes a signed Verified Evaluation (skeval, payload type application/vnd.skeval.verified-evaluation.v1+json, signed by a key
+	// with purpose evaluation-verifier) a precondition of ALLOW: the `evaluation` check is derived from it and must be "executed" (all required
+	// cases executed, coverage sufficient, passed). It never replaces require_complete, it adds to it, and it is the only way an evaluation counts.
+	RequireEvaluation bool `json:"require_evaluation,omitempty"`
 }
 
 // ReviewApprovalCapability is the capability name a signed approval must carry to accept a REVIEW verdict.
@@ -148,6 +176,14 @@ func (p Policy) Validate() error {
 	if err := p.validateKeys(); err != nil {
 		return err
 	}
+	for _, e := range p.Environments {
+		if strings.HasPrefix(e, AssuranceEnvironmentPrefix) {
+			return fmt.Errorf("environments[%s]: %s* environments are evaluation-only and can never be admission environments", e, AssuranceEnvironmentPrefix)
+		}
+	}
+	if err := p.validateEvaluation(); err != nil {
+		return err
+	}
 	if p.Runtime.TimeoutSeconds <= 0 {
 		return fmt.Errorf("runtime.timeout_seconds must be > 0")
 	}
@@ -171,6 +207,52 @@ func (p Policy) Validate() error {
 				return fmt.Errorf("runtime.require_executable_pins: allowed command %q has no runtime.executables pin", c)
 			}
 		}
+	}
+	return nil
+}
+
+func (p Policy) validateEvaluation() error {
+	if p.Assurance.RequireEvaluation {
+		n := 0
+		for _, k := range p.Signatures.TrustedKeys {
+			if k.Purpose == attestation.PurposeEvaluationVerifier {
+				n++
+			}
+		}
+		if n == 0 {
+			return fmt.Errorf("assurance.require_evaluation needs at least one signatures.trusted_keys entry with purpose %q", attestation.PurposeEvaluationVerifier)
+		}
+	}
+	ev := p.Evaluation
+	if ev == nil {
+		return nil
+	}
+	if !strings.HasPrefix(ev.Environment, AssuranceEnvironmentPrefix) || len(ev.Environment) == len(AssuranceEnvironmentPrefix) || len(ev.Environment) > 64 {
+		return fmt.Errorf("evaluation.environment must be an %s<name> environment", AssuranceEnvironmentPrefix)
+	}
+	// (policy.environments may not contain assurance-* names at all, checked in Validate, so this environment is never an admission environment.)
+	if len(ev.Executables) == 0 {
+		return fmt.Errorf("evaluation.executables must pin at least one command")
+	}
+	for name, pin := range ev.Executables {
+		if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/ \t") {
+			return fmt.Errorf("evaluation.executables[%q]: the key must be a command basename", name)
+		}
+		if !strings.HasPrefix(pin.Path, "/") || strings.Contains(pin.Path, "..") || filepath.Base(pin.Path) == "" {
+			return fmt.Errorf("evaluation.executables[%s]: path must be an absolute, resolved path", name)
+		}
+		if !sha256Pin.MatchString(pin.SHA256) {
+			return fmt.Errorf("evaluation.executables[%s]: sha256 (sha256:<64 hex>) is required: an evaluation never runs an unpinned binary", name)
+		}
+	}
+	if ev.MaxTimeoutSeconds <= 0 || ev.MaxTimeoutSeconds > 600 {
+		return fmt.Errorf("evaluation.max_timeout_seconds must be between 1 and 600")
+	}
+	if ev.MaxOutputBytes <= 0 || ev.MaxOutputBytes > 16<<20 {
+		return fmt.Errorf("evaluation.max_output_bytes must be between 1 and 16 MiB")
+	}
+	if ev.TTLSeconds < 0 || ev.TTLSeconds > MaxEvaluationTTLSeconds {
+		return fmt.Errorf("evaluation.ttl_seconds must be between 1 and %d", MaxEvaluationTTLSeconds)
 	}
 	return nil
 }
@@ -224,8 +306,8 @@ func (p Policy) validateKeys() error {
 			purpose = implicit
 		}
 		if purpose == "" {
-			return fmt.Errorf("%s[%s]: missing \"purpose\" (one of %s, %s, %s): a valid signature does not by itself entitle a key to judge evidence; see docs/MIGRATION.md",
-				where, k.ID, attestation.PurposeEvidenceProvider, attestation.PurposeBuilder, attestation.PurposeApprover)
+			return fmt.Errorf("%s[%s]: missing \"purpose\" (one of %s, %s, %s, %s): a valid signature does not by itself entitle a key to judge evidence; see docs/MIGRATION.md",
+				where, k.ID, attestation.PurposeEvidenceProvider, attestation.PurposeBuilder, attestation.PurposeApprover, attestation.PurposeEvaluationVerifier)
 		}
 		if !attestation.ValidPurpose(purpose) {
 			return fmt.Errorf("%s[%s]: unknown purpose %q", where, k.ID, purpose)
