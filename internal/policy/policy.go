@@ -112,6 +112,25 @@ type SignaturePolicy struct {
 	TrustedKeys []attestation.TrustedKey `json:"trusted_keys,omitempty"`
 	// Threshold is the number of distinct trusted keys that must sign (default 1).
 	Threshold int `json:"threshold,omitempty"`
+	// TrustBundle says the trusted keys do NOT live in this file: they come from a root-signed, versioned, rollback-protected trust registry
+	// (docs/TRUST_REGISTRY.md, `skgate serve --trust-bundle`). The policy must then list no key itself, and serve refuses to start without the bundle.
+	TrustBundle bool `json:"trust_bundle,omitempty"`
+}
+
+// WithRegistryKeys returns the policy with the keys of a verified trust registry installed, validated like a policy that listed them itself.
+func (p Policy) WithRegistryKeys(trusted, approvers []attestation.TrustedKey) (Policy, error) {
+	if !p.Signatures.TrustBundle {
+		return Policy{}, fmt.Errorf("policy.signatures.trust_bundle is not set: refusing to mix inline keys with a trust registry")
+	}
+	q := p
+	q.Signatures.TrustedKeys = append([]attestation.TrustedKey(nil), trusted...)
+	q.Capabilities.ApproverKeys = append([]attestation.TrustedKey(nil), approvers...)
+	q.Signatures.TrustBundle = false
+	if err := q.Validate(); err != nil {
+		return Policy{}, fmt.Errorf("the trust registry does not fit the policy: %w", err)
+	}
+	q.Signatures.TrustBundle = true
+	return q, nil
 }
 
 type CapabilityPolicy struct {
@@ -231,7 +250,7 @@ func (p Policy) Validate() error {
 }
 
 func (p Policy) validateEvaluation() error {
-	if p.Assurance.RequireEvaluation {
+	if p.Assurance.RequireEvaluation && !p.Signatures.TrustBundle {
 		n := 0
 		for _, k := range p.Signatures.TrustedKeys {
 			if k.Purpose == attestation.PurposeEvaluationVerifier {
@@ -308,6 +327,12 @@ func (p Policy) ApproverSet() []attestation.TrustedKey {
 // validateKeys enforces the key authority model: every trusted key has exactly one known purpose, ids and key material are unique across all
 // key lists (one key, one purpose, one role), scopes only name environments the policy serves, and signed evidence needs an evidence-provider.
 func (p Policy) validateKeys() error {
+	if p.Signatures.TrustBundle {
+		if len(p.Signatures.TrustedKeys) > 0 || len(p.Capabilities.ApproverKeys) > 0 {
+			return fmt.Errorf("signatures.trust_bundle is set: trusted_keys and approver_keys must come from the trust registry, not from the policy file")
+		}
+		return nil
+	}
 	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
 		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
 	}

@@ -108,6 +108,13 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "SKGATE-DIGEST-REVOKED", "the artifact is revoked or quarantined")
 		return
 	}
+	if er, eerr := s.evidenceRevoked(d); eerr != nil {
+		writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation status of the evidence or its key")
+		return
+	} else if er {
+		writeErr(w, 403, "SKGATE-EVIDENCE-REVOKED", "the evidence this decision rests on, or the key that signed it, has been revoked")
+		return
+	}
 	for _, c := range cmds {
 		if !slices.Contains(d.RuntimePolicy.AllowedCommands, c) || !slices.Contains(s.evaluator.Policy.Runtime.AllowedCommands, c) {
 			writeErr(w, 403, "SKGATE-COMMAND-NOT-ADMITTED", fmt.Sprintf("command %q is not within the runtime policy the artifact was admitted under", c))
@@ -215,6 +222,14 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil && a.DecisionID == "" {
 		writeErr(w, 404, "SKGATE-AUTHORIZATION-UNKNOWN", "no such execution authorization")
 		return
+	}
+	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil {
+		if d, found, derr := s.store.GetDecision(a.DecisionID); derr == nil && found {
+			if er, eerr := s.evidenceRevoked(d); eerr != nil || er {
+				writeErr(w, 403, "SKGATE-EVIDENCE-REVOKED", "the evidence this decision rests on, or the key that signed it, has been revoked (or cannot be checked)")
+				return
+			}
+		}
 	}
 	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{
 		AuthorizationID: r.PathValue("id"), RunID: in.RunID, AttemptID: in.AttemptID, ArtifactDigest: in.ArtifactDigest, Environment: in.Environment,

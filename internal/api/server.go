@@ -229,6 +229,12 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 				return
 			case revoked:
 				st.Status = "revoked"
+			case s.evidenceRevokedFlag(d, &err):
+				if err != nil {
+					writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation status of the evidence or its key")
+					return
+				}
+				st.Status = "revoked"
 			case quarantined:
 				st.Status = "quarantined"
 			default:
@@ -410,4 +416,29 @@ func randomHex(n int) string {
 		panic("skgate: no randomness: " + err.Error()) // an unguessable id cannot be produced: refuse to continue
 	}
 	return hex.EncodeToString(b)
+}
+
+// evidenceRevoked reports whether the key that signed a decision's evidence, or the evidence itself, has been revoked since the decision was made.
+// That invalidates the decision: no new execution authorization, no consume, and `revoked` in every status answer, which skrun polls and aborts on.
+func (s *Server) evidenceRevoked(d admission.Decision) (bool, error) {
+	for _, id := range []string{"key:" + d.EvidenceKeyID, "evidence:" + d.EvidenceDigest} {
+		if id == "key:" || id == "evidence:" {
+			continue
+		}
+		rv, err := s.store.IsRevoked(id, d.Environment)
+		if err != nil {
+			return false, err
+		}
+		if rv {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// evidenceRevokedFlag adapts evidenceRevoked to a switch case: an error is reported through *err and counts as "revoked" so the caller reaches the branch.
+func (s *Server) evidenceRevokedFlag(d admission.Decision, err *error) bool {
+	rv, e := s.evidenceRevoked(d)
+	*err = e
+	return rv || e != nil
 }

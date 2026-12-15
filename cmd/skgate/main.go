@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/domehahn/skgate/internal/trustbundle"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -709,6 +710,10 @@ func runServe(args []string) error {
 	prod := fs.Bool("production", false, "fail closed: refuse test-only policy switches, require a decision key")
 	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "hex Ed25519 private key that signs ALLOW decisions (Decision Contract v1); required with --production")
 	evalKeyFile := fs.String("evaluation-authorizer-key-file", os.Getenv("SKGATE_EVALUATION_AUTHORIZER_KEY_FILE"), "hex Ed25519 private key that signs Evaluation Authorizations (assurance mode, policy.evaluation); must differ from the decision key")
+	bundleFile := fs.String("trust-bundle", os.Getenv("SKGATE_TRUST_BUNDLE"), "root-signed trust registry (DSSE application/vnd.skgate.trust-registry.v1+json); required when the policy says signatures.trust_bundle")
+	rootKeyFile := fs.String("trust-root-key-file", os.Getenv("SKGATE_TRUST_ROOT_KEY_FILE"), "pinned root public key(s), hex, one per line (the only thing trusted out of band)")
+	trustState := fs.String("trust-state", os.Getenv("SKGATE_TRUST_STATE"), "persistent state of the installed registry (rollback and chain protection)")
+	trustGenesis := fs.Bool("trust-genesis", false, "install the FIRST registry (only valid when there is no trust state)")
 	ttl := fs.Duration("decision-ttl", 24*time.Hour, "validity of a decision (never longer than the signed evidence)")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "allow a NON-production server to listen beyond the loopback interface (unsafe)")
 	if err := fs.Parse(args); err != nil {
@@ -729,6 +734,9 @@ func runServe(args []string) error {
 	}
 	p, err := policy.Load(*pp)
 	if err != nil {
+		return err
+	}
+	if p, err = applyTrustBundle(p, *bundleFile, *rootKeyFile, *trustState, *trustGenesis, time.Now()); err != nil {
 		return err
 	}
 	var signer *contract.Signer
@@ -843,4 +851,42 @@ func buildAuthenticator(adminToken, issuer, audience string, getenv func(string)
 		authenticator.RegisterAPIToken(v, t.role)
 	}
 	return authenticator, nil
+}
+
+// applyTrustBundle installs the keys of a verified, current, rollback-checked trust registry into the policy. A policy that says trust_bundle refuses
+// to run without one; a policy that does not say so refuses a bundle (no mixing, no silent override).
+func applyTrustBundle(p policy.Policy, bundleFile, rootKeyFile, statePath string, genesis bool, now time.Time) (policy.Policy, error) {
+	if !p.Signatures.TrustBundle {
+		if bundleFile != "" || rootKeyFile != "" || genesis {
+			return p, errors.New("a trust bundle was given but the policy does not say signatures.trust_bundle: refusing to mix inline keys with a registry")
+		}
+		return p, nil
+	}
+	if bundleFile == "" || rootKeyFile == "" || statePath == "" {
+		return p, errors.New("policy.signatures.trust_bundle is set: --trust-bundle, --trust-root-key-file and --trust-state are required (there is no trust on first use)")
+	}
+	rb, err := os.ReadFile(rootKeyFile)
+	if err != nil {
+		return p, err
+	}
+	roots, err := trustbundle.ParseRootKeys(rb)
+	if err != nil {
+		return p, err
+	}
+	raw, err := os.ReadFile(bundleFile)
+	if err != nil {
+		return p, err
+	}
+	var env attestation.DSSEEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return p, fmt.Errorf("trust bundle: %w", err)
+	}
+	v, err := trustbundle.Verify(env, roots, now)
+	if err != nil {
+		return p, err
+	}
+	if err := trustbundle.Accept(v, statePath, genesis, now); err != nil {
+		return p, err
+	}
+	return p.WithRegistryKeys(v.Bundle.TrustedKeys, v.Bundle.ApproverKeys)
 }

@@ -139,6 +139,9 @@ type Decision struct {
 	EvaluationCheck string `json:"evaluation_check,omitempty"`
 	// EvaluationRecordDigest is the record digest of that verified evaluation, kept for audit.
 	EvaluationRecordDigest string `json:"evaluation_record_digest,omitempty"`
+	// EvidenceKeyID is the trusted key that signed the evidence the decision rests on: revoking the key (revocation "key:<id>") or the evidence
+	// (revocation "evidence:<digest>") invalidates the decision, its execution authorizations and, through the status answer, runs in flight.
+	EvidenceKeyID string `json:"evidence_key_id,omitempty"`
 	// SignedDecision is the Decision Contract v1 envelope (docs/DECISION_CONTRACT.md). Present only on ALLOW decisions made from signed
 	// evidence by a server that holds a decision key; this is what skrun verifies.
 	SignedDecision *attestation.DSSEEnvelope `json:"signed_decision,omitempty"`

@@ -162,7 +162,19 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 				deny("SKGATE-EVIDENCE-SUBJECT-MISMATCH", "the signed evidence names another artifact than the request")
 			}
 			d.EvidenceDigest = a.EvidenceDigest
+			d.EvidenceKeyID = a.SignerKeyID
 			d.TreeDigest = a.TreeDigest
+			// revocation of the signing key or of this very evidence (identifiers in the revocation ledger: "key:<id>", "evidence:<digest>")
+			if e.Revocations != nil {
+				for _, r := range []struct{ id, code, what string }{{"key:" + a.SignerKeyID, "SKGATE-EVIDENCE-KEY-REVOKED", "the key that signed the evidence"},
+					{"evidence:" + a.EvidenceDigest, "SKGATE-EVIDENCE-REVOKED", "this evidence"}} {
+					if rv, rerr := e.Revocations.IsRevoked(r.id, req.Environment); rerr != nil {
+						deny("SKGATE-REVOCATION-STATE-UNAVAILABLE", rerr.Error())
+					} else if rv {
+						deny(r.code, r.what+" has been revoked")
+					}
+				}
+			}
 			if bad := claimMismatches(req.Evidence, a); len(bad) > 0 {
 				deny("SKGATE-CLAIM-MISMATCH", fmt.Sprintf("request claims differ from the signed evidence: %s", strings.Join(bad, ", ")))
 			}
@@ -202,6 +214,12 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			switch {
 			case derr != nil:
 				deny(code, derr.Error())
+			case derr == nil && a.SemanticallyChecked && a.EvaluationCheck != res.Check:
+				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evidence states its evaluation check as "+a.EvaluationCheck+" but the verified evaluation derives "+res.Check)
+			case derr == nil && a.SemanticallyChecked && res.Check == EvaluationExecuted && a.EvaluationResultDigest != res.RecordDigest:
+				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evaluation check of the evidence is not about this verified evaluation (record digest differs)")
+			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment):
+				deny("SKGATE-EVALUATION-REVOKED", "the verified evaluation or the key that signed it has been revoked")
 			case derr == nil && res.Bridge != NativeEvaluationBridge:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-NON-NATIVE", "the evaluation did not run in skrun's native evaluation mode (bridge "+res.Bridge+"): only native evaluations count")
@@ -425,4 +443,15 @@ func claimsCapability(env attestation.DSSEEnvelope, capability string) bool {
 		Capability string `json:"capability"`
 	}
 	return json.Unmarshal(raw, &p) == nil && p.Capability == capability
+}
+
+// evaluationRevoked reports a revoked evaluation-verifier key or verified evaluation (ledger identifiers "key:<id>" and "evaluation:<record digest>").
+// A ledger that cannot answer counts as revoked (fail closed).
+func evaluationRevoked(e Evaluator, res EvaluationResult, env string) bool {
+	for _, id := range []string{"key:" + res.SignerKeyID, "evaluation:" + res.RecordDigest} {
+		if rv, err := e.Revocations.IsRevoked(id, env); err != nil || rv {
+			return true
+		}
+	}
+	return false
 }
