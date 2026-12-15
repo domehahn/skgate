@@ -82,6 +82,8 @@ func run(args []string) error {
 		return runRestore(args[1:])
 	case "keygen":
 		return runKeygen(args[1:])
+	case "store":
+		return runStore(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -632,7 +634,13 @@ func runRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	return st.Restore(data)
+	if err := st.Restore(data); err != nil {
+		return err
+	}
+	if _, ok := st.(store.Integrity); ok {
+		fmt.Fprintln(os.Stderr, "restored. A restore can re-open authorizations that were spent after the backup: now run `skgate store bump-epoch --decision-key-file ...` and raise --min-epoch on every skgate process (docs/STORE_INTEGRITY.md).")
+	}
+	return nil
 }
 
 // cliIdentity is the audit identity of a local CLI action: the operating system user. It cannot be chosen by a flag.
@@ -710,6 +718,10 @@ func runServe(args []string) error {
 	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "hex Ed25519 private key that signs ALLOW decisions (Decision Contract v1); required with --production")
 	ttl := fs.Duration("decision-ttl", 24*time.Hour, "validity of a decision (never longer than the signed evidence)")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "allow a NON-production server to listen beyond the loopback interface (unsafe)")
+	var ifl integrityFlags
+	fs.StringVar(&ifl.anchorFiles, "anchor-file", os.Getenv("SKGATE_ANCHOR_FILE"), "postgres: file that receives a signed anchor of the consumption log before every consume answer (first file is written; all are checked); keep it where the database administrator cannot write")
+	fs.Int64Var(&ifl.minEpoch, "min-epoch", envInt("SKGATE_MIN_EPOCH"), "postgres: refuse to serve when the database's signed store epoch is below this (raise it after every restore)")
+	integrityEvery := fs.Duration("integrity-interval", time.Minute, "postgres: re-verify the consumption log and the anchors this often; a finding makes skgate refuse to consume until restarted (0 disables the periodic check, the startup check always runs)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -749,6 +761,11 @@ func runServe(args []string) error {
 		return err
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	intCtx, stopIntegrity := context.WithCancel(context.Background())
+	defer stopIntegrity()
+	if st, err = guardStore(intCtx, st, signer, ifl, *integrityEvery, *prod, logger); err != nil {
+		return err
+	}
 	ev := admission.New(p).WithRevocations(st).WithQuarantines(st)
 	ev.DecisionTTL = *ttl
 	if signer != nil {
@@ -826,4 +843,10 @@ func buildAuthenticator(adminToken, issuer, audience string, getenv func(string)
 		authenticator.RegisterAPIToken(v, t.role)
 	}
 	return authenticator, nil
+}
+
+func envInt(key string) int64 {
+	var n int64
+	_, _ = fmt.Sscanf(os.Getenv(key), "%d", &n)
+	return n
 }

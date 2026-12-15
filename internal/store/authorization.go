@@ -55,6 +55,8 @@ type ConsumeResult struct {
 	Authorization Authorization
 	Consumption   Consumption
 	Replay        bool
+	// Chain is the head of the consumption log after this consumption (zero for a replay and for the file store).
+	Chain ChainHead
 }
 
 // Errors of the authorization lifecycle. Each one is a refusal; none of them consumes a use.
