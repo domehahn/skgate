@@ -106,7 +106,7 @@ mode. A non-production server listens on loopback only unless `--allow-non-loopb
 | `/api/v1/revocations` | `POST` | `admin` | Emergency revoke skill artifact digest |
 | `/api/v1/revocations` | `GET` | `viewer` / `admin` | List active environment revocations |
 | `/api/v1/decisions` | `GET` | `auditor` / `admin` | Retrieve historical admission audit records |
-| `/api/v1/evaluation-authorizations` | `POST` | `evaluation-issuer` / `admin` | Assurance mode: single-use execution authorization for ONE evaluation run (never a decision), see [docs/EVALUATION_ISSUER.md](docs/EVALUATION_ISSUER.md) |
+| `/api/v1/evaluation-authorizations` | `POST` | `evaluation-issuer` / `admin` | Assurance mode: the twin skeval Evaluation Authorizations for ONE evaluation run (no execution authorization, no decision), see [docs/EVALUATION_ISSUER.md](docs/EVALUATION_ISSUER.md) |
 | `/api/v1/decisions/{id}/status` | `GET` | any authenticated role | Revocation / expiry re-check of an issued decision |
 | `/healthz` | `GET` | *Public* | Liveness probe |
 | `/readyz` | `GET` | *Public* | Readiness probe |

@@ -18,6 +18,9 @@ const VerifiedEvaluationPayloadType = "application/vnd.skeval.verified-evaluatio
 
 const verifiedEvaluationSchema = "skeval.verified-evaluation/v1"
 
+// NativeEvaluationBridge is the isolation bridge of skrun's native evaluation mode (`skrun exec --evaluation`), the only one that counts.
+const NativeEvaluationBridge = "skrun-evaluation-mode"
+
 // Outcomes of the derived `evaluation` check (the vocabulary of skil's evidence checks).
 const (
 	EvaluationExecuted = "executed" // every required case ran, coverage sufficient, passed

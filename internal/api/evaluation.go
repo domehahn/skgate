@@ -1,49 +1,119 @@
 package api
 
 import (
-	"encoding/base64"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"path/filepath"
-	"strings"
+	"slices"
 	"time"
 
-	"github.com/domehahn/skgate/internal/admission"
-	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/digest"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 )
 
-// Evaluation Issuer (assurance mode), docs/EVALUATION_ISSUER.md.
+// Evaluation Authorization issuer (assurance mode), docs/EVALUATION_ISSUER.md.
 //
-// skeval must run an artifact nobody has admitted yet in order to produce evidence for it. This endpoint issues the one object skrun needs for
-// that, an execution authorization, under hard limits that the production path does not have: an assurance-* environment (never an admission
-// environment), exactly one use, a pinned `sh`-class command, no network, no secrets, bound to the tree (and package) digest. It issues ONLY to the
-// evaluation-issuer role. It stores no admission decision, signs no decision and mints no evidence: the evidence for a skill comes from skil, from
-// a verifier-signed skeval Verified Evaluation, and the admission decision from POST /api/v1/evaluate.
+// skeval must run an artifact nobody has admitted yet in order to produce evidence for it. skgate is the assurance authority for that: it signs the
+// Evaluation Authorizations (skeval docs/EVALUATION_AUTHORIZATION.md) that skeval's runner and skrun's native `exec --evaluation` consume. An
+// Evaluation Authorization is not an execution authorization, not an admission decision and not evidence: other payload type, other audience, assurance-*
+// environment, grants all false, no network, no secrets. skgate issues them with its OWN `evaluation-authorizer` key (never the decision key), only
 //
-// The authorization is stored with the same ledger as production authorizations, so consume (single use, atomic, replay-safe, also across
-// processes), complete and the signed status answer are the very same, already tested, code paths.
+//   - to the evaluation-issuer role,
+//   - for a specification (spec digest + suite digest) that the policy pins,
+//   - to an evaluation runner key the policy lists,
+//   - when the requester is neither the artifact author nor the spec author and those two are different identities,
+//   - for an artifact that is not revoked or quarantined.
+//
+// One issuance per (environment, run): the identical request returns the stored pair, anything else for the run is refused. skgate keeps no
+// consumption ledger for these: single use is spent by the runner (once) and by skrun (once per execution) in their own ledgers.
 
 const (
-	evalAuthIDPrefix     = "evalauth-"
-	evalDecisionIDPrefix = "eval-" // the "decision id" skrun asks the status of; resolves to the authorization, never to an admission decision
-	defaultEvalTTL       = 600 * time.Second
+	// EvaluationAuthorizationPayloadType and the schema are skeval's (pkg/evalauth).
+	EvaluationAuthorizationPayloadType = "application/vnd.skeval.evaluation-authorization.v1+json"
+	EvaluationAuthorizationSchema      = "skeval.evaluation-authorization/v1"
+	audienceRunner                     = "skeval-runner"
+	audienceSkrun                      = "skrun-evaluation"
+	defaultEvalTTL                     = 600 * time.Second
 )
 
-// evaluationRequest is the Issuer contract of skeval's sandbox.Issuer (docs/EVALUATION_AUTHORIZATION.md, section 7). Member names are the Go field
-// names skeval serialises.
+// evalPayload mirrors skeval's evalauth.Payload member for member (skeval refuses unknown members).
+type evalPayload struct {
+	SchemaVersion   string          `json:"schema_version"`
+	AuthorizationID string          `json:"authorization_id"`
+	Purpose         string          `json:"purpose"`
+	Environment     string          `json:"environment"`
+	Audience        string          `json:"audience"`
+	ArtifactDigest  string          `json:"artifact_digest"`
+	PackageDigest   string          `json:"package_digest,omitempty"`
+	SpecDigest      string          `json:"spec_digest"`
+	SuiteDigest     string          `json:"suite_digest"`
+	RunnerKeyID     string          `json:"runner_key_id"`
+	TaskID          string          `json:"task_id"`
+	RunID           string          `json:"run_id"`
+	IssuedAt        string          `json:"issued_at"`
+	ExpiresAt       string          `json:"expires_at"`
+	Capabilities    evalCapabilites `json:"capabilities"`
+	Grants          evalGrants      `json:"grants"`
+	IssuedBy        string          `json:"issued_by"`
+	KeyID           string          `json:"key_id"`
+}
+
+type evalGrants struct {
+	Execution bool `json:"execution"`
+	Admission bool `json:"admission"`
+	Promotion bool `json:"promotion"`
+}
+
+type evalLimits struct {
+	TimeoutSeconds int   `json:"timeout_seconds"`
+	MaxMemoryMB    int   `json:"max_memory_mb"`
+	MaxPIDs        int   `json:"max_pids"`
+	MaxOutputBytes int64 `json:"max_output_bytes"`
+	MaxCPUSeconds  int   `json:"max_cpu_seconds"`
+	MaxExecutions  int   `json:"max_executions"`
+}
+
+type evalCapabilites struct {
+	Network         string     `json:"network"`
+	Secrets         []string   `json:"secrets"`
+	ProductionData  bool       `json:"production_data"`
+	HostCredentials bool       `json:"host_credentials"`
+	DockerSocket    bool       `json:"docker_socket"`
+	WorkspaceWrite  bool       `json:"workspace_write"`
+	Model           string     `json:"model"`
+	Limits          evalLimits `json:"limits"`
+}
+
 type evaluationRequest struct {
-	RunID          string `json:"RunID"`
-	TaskID         string `json:"TaskID,omitempty"`
-	ArtifactDigest string `json:"ArtifactDigest"` // tree digest of the unpacked artifact (what skrun binds)
-	PackageDigest  string `json:"PackageDigest,omitempty"`
-	Command        string `json:"Command"` // basename or the resolved absolute path of a command pinned in policy.evaluation.executables
-	WorkspaceWrite bool   `json:"WorkspaceWrite"`
-	TimeoutSeconds int    `json:"TimeoutSeconds"`
-	MaxOutputBytes int64  `json:"MaxOutputBytes"`
+	RunID          string `json:"run_id"`
+	TaskID         string `json:"task_id"`
+	ArtifactDigest string `json:"artifact_digest"` // tree digest of the unpacked artifact (what skrun binds)
+	PackageDigest  string `json:"package_digest,omitempty"`
+	SpecDigest     string `json:"spec_digest"`
+	SuiteDigest    string `json:"suite_digest"`
+	RunnerKeyID    string `json:"runner_key_id"`
+	// ArtifactAuthor and SpecAuthor are the identities of who wrote the artifact and the specification (as the platform knows them, e.g. jwt:<sub>).
+	ArtifactAuthor string `json:"artifact_author"`
+	SpecAuthor     string `json:"spec_author"`
+	WorkspaceWrite bool   `json:"workspace_write"`
+}
+
+type evaluationResponse struct {
+	AuthorizationID     string          `json:"authorization_id"`
+	Existing            bool            `json:"existing,omitempty"`
+	RunnerAuthorization json.RawMessage `json:"runner_authorization"`
+	SkrunAuthorization  json.RawMessage `json:"skrun_authorization"`
+}
+
+type storedPair struct {
+	Runner json.RawMessage `json:"runner_authorization"`
+	Skrun  json.RawMessage `json:"skrun_authorization"`
+}
+
+func pinned(list []policy.PinnedSpec, spec, suite string) bool {
+	return slices.ContainsFunc(list, func(p policy.PinnedSpec) bool { return p.SpecDigest == spec && p.SuiteDigest == suite })
 }
 
 func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
@@ -52,8 +122,8 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "SKGATE-EVALUATION-NOT-ENABLED", "this skgate is not in assurance mode: policy.evaluation is not configured")
 		return
 	}
-	if s.evaluator.Signer == nil {
-		writeErr(w, 503, "SKGATE-NO-DECISION-KEY", "no signing key configured: skgate cannot sign evaluation authorizations")
+	if s.evalSigner == nil {
+		writeErr(w, 503, "SKGATE-NO-EVALUATION-KEY", "no evaluation-authorizer key configured (--evaluation-authorizer-key-file): skgate cannot sign Evaluation Authorizations")
 		return
 	}
 	var in evaluationRequest
@@ -62,35 +132,48 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bad := func(msg string) { writeErr(w, 400, "SKGATE-EVALUATION-INVALID", msg) }
-	if !idPattern.MatchString(in.RunID) || (in.TaskID != "" && !idPattern.MatchString(in.TaskID)) {
-		bad("RunID (and optional TaskID) of 1-128 characters [A-Za-z0-9._:/-] are required")
+	if !idPattern.MatchString(in.RunID) || !idPattern.MatchString(in.TaskID) {
+		bad("run_id and task_id of 1-128 characters [A-Za-z0-9._:/-] are required")
 		return
 	}
-	if err := digest.ValidateSHA256(in.ArtifactDigest); err != nil {
-		bad("ArtifactDigest (the tree digest): " + err.Error())
-		return
-	}
-	if in.PackageDigest != "" {
-		if err := digest.ValidateSHA256(in.PackageDigest); err != nil {
-			bad("PackageDigest: " + err.Error())
+	for name, d := range map[string]string{"artifact_digest (the tree digest)": in.ArtifactDigest, "spec_digest": in.SpecDigest, "suite_digest": in.SuiteDigest} {
+		if err := digest.ValidateSHA256(d); err != nil {
+			bad(name + ": " + err.Error())
 			return
 		}
 	}
-	cmd := filepath.Base(in.Command)
-	pin, ok := ev.Executables[cmd]
-	if !ok || in.Command == "" || (strings.Contains(in.Command, "/") && in.Command != pin.Path) {
-		writeErr(w, 403, "SKGATE-COMMAND-NOT-ADMITTED", fmt.Sprintf("command %q is not pinned in policy.evaluation.executables (an evaluation runs only pinned binaries)", in.Command))
+	if in.PackageDigest != "" {
+		if err := digest.ValidateSHA256(in.PackageDigest); err != nil {
+			bad("package_digest: " + err.Error())
+			return
+		}
+	}
+	if in.ArtifactAuthor == "" || in.SpecAuthor == "" || len(in.ArtifactAuthor) > 256 || len(in.SpecAuthor) > 256 {
+		bad("artifact_author and spec_author are required")
+		return
+	}
+	principal := principalFrom(r)
+	// separation of duties: nobody evaluates what they wrote or specified, and the specification author is not the artifact author
+	switch {
+	case in.ArtifactAuthor == in.SpecAuthor:
+		writeErr(w, 403, "SKGATE-EVALUATION-SEPARATION", "the specification author may not be the artifact author")
+		return
+	case principal.Subject == in.ArtifactAuthor || principal.Subject == in.SpecAuthor:
+		writeErr(w, 403, "SKGATE-EVALUATION-SEPARATION", "the requester may not be the artifact author or the specification author")
+		return
+	}
+	if !pinned(ev.PinnedSpecs, in.SpecDigest, in.SuiteDigest) {
+		writeErr(w, 403, "SKGATE-EVALUATION-SPEC-NOT-PINNED", "this specification (spec digest and suite digest) is not pinned by policy.evaluation.pinned_specs")
+		return
+	}
+	if !slices.Contains(ev.RunnerKeys, in.RunnerKeyID) {
+		writeErr(w, 403, "SKGATE-EVALUATION-RUNNER-NOT-ALLOWED", "this evaluation runner key is not listed in policy.evaluation.runner_keys")
 		return
 	}
 	if in.WorkspaceWrite && !ev.AllowWorkspaceWrite {
 		writeErr(w, 403, "SKGATE-EVALUATION-WORKSPACE-WRITE", "policy.evaluation does not allow a writable workspace")
 		return
 	}
-	if in.TimeoutSeconds < 1 || in.TimeoutSeconds > ev.MaxTimeoutSeconds || in.MaxOutputBytes < 1 || in.MaxOutputBytes > ev.MaxOutputBytes {
-		bad(fmt.Sprintf("TimeoutSeconds must be 1..%d and MaxOutputBytes 1..%d", ev.MaxTimeoutSeconds, ev.MaxOutputBytes))
-		return
-	}
-	// skrun keys consume, status and revocation by the admission digest: the package digest when there is one, else the bound (tree) digest.
 	admissionDigest := in.ArtifactDigest
 	if in.PackageDigest != "" {
 		admissionDigest = in.PackageDigest
@@ -111,120 +194,60 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 		ttl = time.Duration(ev.TTLSeconds) * time.Second
 	}
 	now := s.evaluator.Now().UTC().Truncate(time.Second)
-	suffix := randomHex(12)
-	id, decisionID := evalAuthIDPrefix+suffix, evalDecisionIDPrefix+suffix
-	pol := contract.RuntimePolicy{
-		SchemaVersion:       contract.RuntimePolicySchema,
-		ArtifactDigest:      in.ArtifactDigest,
-		AllowedCommands:     []string{cmd},
-		AllowedSecrets:      []string{}, // an evaluation never receives a secret
-		AllowWorkspaceWrite: in.WorkspaceWrite,
-		AllowNetwork:        false, // and never a network
-		TimeoutSeconds:      in.TimeoutSeconds,
-		MaxOutputBytes:      in.MaxOutputBytes,
+	fp := requestFingerprint(in, ev.Environment)
+	mk := func(audience string) (json.RawMessage, string, error) {
+		id := "ea-" + randomHex(12)
+		p := evalPayload{
+			SchemaVersion: EvaluationAuthorizationSchema, AuthorizationID: id, Purpose: "evaluation", Environment: ev.Environment, Audience: audience,
+			ArtifactDigest: in.ArtifactDigest, PackageDigest: in.PackageDigest, SpecDigest: in.SpecDigest, SuiteDigest: in.SuiteDigest, RunnerKeyID: in.RunnerKeyID,
+			TaskID: in.TaskID, RunID: in.RunID, IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(ttl).Format(time.RFC3339),
+			Capabilities: evalCapabilites{Network: "none", Secrets: []string{}, WorkspaceWrite: in.WorkspaceWrite, Model: "scripted", Limits: evalLimits{
+				TimeoutSeconds: ev.Limits.TimeoutSeconds, MaxMemoryMB: ev.Limits.MaxMemoryMB, MaxPIDs: ev.Limits.MaxPIDs, MaxOutputBytes: ev.Limits.MaxOutputBytes,
+				MaxCPUSeconds: ev.Limits.MaxCPUSeconds, MaxExecutions: ev.Limits.MaxExecutions}},
+			IssuedBy: s.evalSigner.Issuer(), KeyID: s.evalSigner.KeyID(),
+		}
+		env, err := s.evalSigner.SignPayload(EvaluationAuthorizationPayloadType, p)
+		if err != nil {
+			return nil, "", err
+		}
+		raw, err := json.Marshal(env)
+		return raw, id, err
 	}
-	payload := contract.AuthorizationPayload{
-		AuthorizationID: id,
-		DecisionID:      decisionID,
-		Environment:     ev.Environment,
-		ArtifactDigest:  in.ArtifactDigest,
-		PackageDigest:   in.PackageDigest,
-		Executables:     []contract.ExecutablePin{{Command: cmd, Path: pin.Path, SHA256: pin.SHA256}},
-		PolicyDigest:    admission.PolicyDigest(s.evaluator.Policy),
-		RunID:           in.RunID,
-		TaskID:          in.TaskID,
-		Commands:        []string{cmd},
-		MaxUses:         1,
-		IssuedAt:        now.Format(time.RFC3339),
-		ExpiresAt:       now.Add(ttl).Format(time.RFC3339),
-		RuntimePolicy:   pol,
-	}
-	env, err := s.evaluator.Signer.SignAuthorization(payload)
+	runnerEnv, runnerID, err := mk(audienceRunner)
 	if err != nil {
 		writeErr(w, 500, "SKGATE-AUTHORIZATION-SIGN-FAILED", err.Error())
 		return
 	}
-	raw, _ := json.Marshal(env)
-	principal := principalFrom(r)
+	skrunEnv, _, err := mk(audienceSkrun)
+	if err != nil {
+		writeErr(w, 500, "SKGATE-AUTHORIZATION-SIGN-FAILED", err.Error())
+		return
+	}
+	pair, _ := json.Marshal(storedPair{Runner: runnerEnv, Skrun: skrunEnv})
 	stored, existing, err := s.store.SaveAuthorization(store.Authorization{
-		ID: id, DecisionID: decisionID, ArtifactDigest: admissionDigest, Environment: ev.Environment, RunID: in.RunID, TaskID: in.TaskID,
-		Commands: []string{cmd}, MaxUses: 1, IssuedAt: now, ExpiresAt: now.Add(ttl), IssuedBy: principal.Subject, Envelope: raw,
+		ID: runnerID, ArtifactDigest: admissionDigest, Environment: ev.Environment, RunID: in.RunID, TaskID: in.TaskID, Commands: []string{fp}, MaxUses: 1,
+		IssuedAt: now, ExpiresAt: now.Add(ttl), IssuedBy: principal.Subject, Envelope: pair,
 	})
 	if err != nil {
 		writeErr(w, 503, "SKGATE-AUTHORIZATION-STORE-FAILED", err.Error())
 		return
 	}
-	if existing && !sameEvaluationRequest(stored, in, ev, pin) {
-		writeErr(w, 409, "SKGATE-RUN-ALREADY-AUTHORIZED", "this run already has a different evaluation authorization (one authorization per run)")
+	if existing && (len(stored.Commands) != 1 || stored.Commands[0] != fp) {
+		writeErr(w, 409, "SKGATE-RUN-ALREADY-AUTHORIZED", "this run already has a different evaluation authorization (one issuance per run)")
 		return
 	}
+	var sp storedPair
+	_ = json.Unmarshal(stored.Envelope, &sp)
 	s.logger.Info("audit event", "action", "issue-evaluation-authorization", "authorization_id", stored.ID, "run_id", stored.RunID, "task_id", stored.TaskID,
-		"tree_digest", in.ArtifactDigest, "package_digest", in.PackageDigest, "environment", stored.Environment, "actor", principal.Subject, "existing", existing)
-	// 200 for a new and for a repeated request alike (skeval's issuer client accepts exactly 200); `existing` tells them apart.
-	writeJSON(w, 200, authorizationResponse{AuthorizationID: stored.ID, Existing: existing, Envelope: stored.Envelope})
+		"tree_digest", in.ArtifactDigest, "package_digest", in.PackageDigest, "spec_digest", in.SpecDigest, "runner_key_id", in.RunnerKeyID,
+		"artifact_author", in.ArtifactAuthor, "spec_author", in.SpecAuthor, "environment", stored.Environment, "actor", principal.Subject, "existing", existing)
+	// 200 for a new and for a repeated request alike; `existing` tells them apart
+	writeJSON(w, 200, evaluationResponse{AuthorizationID: stored.ID, Existing: existing, RunnerAuthorization: sp.Runner, SkrunAuthorization: sp.Skrun})
 }
 
-// sameEvaluationRequest reports whether an already stored authorization for this (environment, run) was issued for exactly this request. A repeated
-// identical request returns the stored authorization (so a lost response can be retried); anything else for the run is refused.
-func sameEvaluationRequest(stored store.Authorization, in evaluationRequest, ev *policy.EvaluationPolicy, pin policy.ExecutablePin) bool {
-	if !strings.HasPrefix(stored.ID, evalAuthIDPrefix) || stored.TaskID != in.TaskID {
-		return false
-	}
-	var e struct {
-		Payload string `json:"payload"`
-	}
-	if json.Unmarshal(stored.Envelope, &e) != nil {
-		return false
-	}
-	b, err := base64.StdEncoding.DecodeString(e.Payload)
-	if err != nil {
-		return false
-	}
-	var p contract.AuthorizationPayload
-	if json.Unmarshal(b, &p) != nil {
-		return false
-	}
-	rp := p.RuntimePolicy
-	return p.ArtifactDigest == in.ArtifactDigest && p.PackageDigest == in.PackageDigest && p.Environment == ev.Environment &&
-		len(p.Commands) == 1 && p.Commands[0] == filepath.Base(in.Command) && len(p.Executables) == 1 && p.Executables[0].Path == pin.Path && p.Executables[0].SHA256 == pin.SHA256 &&
-		rp.AllowWorkspaceWrite == in.WorkspaceWrite && rp.TimeoutSeconds == in.TimeoutSeconds && rp.MaxOutputBytes == in.MaxOutputBytes
-}
-
-// evaluationStatus answers the status query for the "decision id" of an evaluation authorization. There is no admission decision behind it: the
-// authorization itself is looked up, and it is `valid` while it exists, is unexpired (a run that started in time is not aborted by expiry) and its
-// artifact is neither revoked nor quarantined.
-func (s *Server) evaluationStatus(w http.ResponseWriter, id, nonce string) {
-	now := s.evaluator.Now().UTC().Truncate(time.Second)
-	st := contract.StatusPayload{DecisionID: id, Nonce: nonce, IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(contract.StatusFreshness).Format(time.RFC3339), Status: "unknown"}
-	code := 404
-	a, err := s.store.GetAuthorization(evalAuthIDPrefix + strings.TrimPrefix(id, evalDecisionIDPrefix))
-	switch {
-	case err == nil && a.DecisionID == id:
-		st.ArtifactDigest, st.Environment = a.ArtifactDigest, a.Environment
-		code = 200
-		revoked, rerr := s.store.IsRevoked(a.ArtifactDigest, a.Environment)
-		quarantined, qerr := s.store.IsQuarantined(a.ArtifactDigest, a.Environment)
-		switch {
-		case rerr != nil || qerr != nil:
-			writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation or quarantine status")
-			return
-		case revoked:
-			st.Status = "revoked"
-		case quarantined:
-			st.Status = "quarantined"
-		case !now.Before(a.ExpiresAt):
-			st.Status = "expired"
-		default:
-			st.Status, st.Valid = "valid", true
-		}
-	case err != nil && err != store.ErrAuthorizationNotFound:
-		writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", err.Error())
-		return
-	}
-	env, err := s.evaluator.Signer.SignStatus(st)
-	if err != nil {
-		writeErr(w, 500, "SKGATE-STATUS-SIGN-FAILED", err.Error())
-		return
-	}
-	writeJSON(w, code, map[string]any{"decision_id": id, "status": st.Status, "valid": st.Valid, "checked_at": st.IssuedAt, "signed_status": env})
+// requestFingerprint is what makes a repeated request recognisable: every member that shapes the authorization.
+func requestFingerprint(in evaluationRequest, env string) string {
+	b, _ := json.Marshal([]any{env, in.RunID, in.TaskID, in.ArtifactDigest, in.PackageDigest, in.SpecDigest, in.SuiteDigest, in.RunnerKeyID, in.ArtifactAuthor, in.SpecAuthor, in.WorkspaceWrite})
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }

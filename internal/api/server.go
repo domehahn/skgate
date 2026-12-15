@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -25,9 +24,11 @@ type Server struct {
 	store         store.Store
 	authenticator *auth.Authenticator
 	production    bool
-	logger        *slog.Logger
-	total         atomic.Uint64
-	denied        atomic.Uint64
+	// evalSigner signs Evaluation Authorizations with the evaluation-authorizer key (never the decision key); nil: the issuer answers 503.
+	evalSigner *contract.Signer
+	logger     *slog.Logger
+	total      atomic.Uint64
+	denied     atomic.Uint64
 }
 
 func New(e admission.Evaluator, st store.Store, token string, production bool, logger *slog.Logger) *Server {
@@ -42,6 +43,12 @@ func New(e admission.Evaluator, st store.Store, token string, production bool, l
 		production:    production,
 		logger:        logger,
 	}
+}
+
+// WithEvaluationSigner sets the evaluation-authorizer key. It must not be the decision key.
+func (s *Server) WithEvaluationSigner(sg *contract.Signer) *Server {
+	s.evalSigner = sg
+	return s
 }
 
 func (s *Server) WithAuthenticator(a *auth.Authenticator) *Server {
@@ -195,10 +202,6 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.evaluator.Signer == nil {
 		writeErr(w, 503, "SKGATE-NO-DECISION-KEY", "no decision key configured: skgate cannot sign status answers")
-		return
-	}
-	if strings.HasPrefix(id, evalDecisionIDPrefix) {
-		s.evaluationStatus(w, id, nonce)
 		return
 	}
 	d, found, err := s.store.GetDecision(id)

@@ -14,8 +14,8 @@ func evalPolicy(t *testing.T) Policy {
 	_, v := testutil.KeyFor(t, "verifier", attestation.PurposeEvaluationVerifier)
 	p.Signatures.TrustedKeys = []attestation.TrustedKey{k, v}
 	p.Assurance.RequireEvaluation = true
-	p.Evaluation = &EvaluationPolicy{Environment: "assurance-eval", MaxTimeoutSeconds: 60, MaxOutputBytes: 1 << 20,
-		Executables: map[string]ExecutablePin{"dash": {Path: "/usr/bin/dash", SHA256: "sha256:" + strings.Repeat("a", 64)}}}
+	p.Evaluation = &EvaluationPolicy{Environment: "assurance-eval", PinnedSpecs: []PinnedSpec{{SpecDigest: "sha256:" + strings.Repeat("a", 64), SuiteDigest: "sha256:" + strings.Repeat("b", 64)}},
+		RunnerKeys: []string{"sha256:" + strings.Repeat("c", 64)}, Limits: EvaluationLimits{TimeoutSeconds: 60, MaxMemoryMB: 256, MaxPIDs: 64, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 60, MaxExecutions: 16}}
 	return p
 }
 
@@ -72,24 +72,25 @@ func TestAssuranceEnvironmentsAreNeverAdmissionEnvironments(t *testing.T) {
 }
 
 func TestEvaluationPolicyValidation(t *testing.T) {
+	bad := "sha256:abc"
 	for name, mut := range map[string]func(*Policy){
 		"production environment": func(p *Policy) { p.Evaluation.Environment = "production" },
 		"empty suffix":           func(p *Policy) { p.Evaluation.Environment = "assurance-" },
-		"no executables":         func(p *Policy) { p.Evaluation.Executables = nil },
-		"unpinned executable":    func(p *Policy) { p.Evaluation.Executables["dash"] = ExecutablePin{Path: "/usr/bin/dash"} },
-		"relative path": func(p *Policy) {
-			p.Evaluation.Executables["dash"] = ExecutablePin{Path: "dash", SHA256: "sha256:" + strings.Repeat("a", 64)}
-		},
-		"path with ..": func(p *Policy) {
-			p.Evaluation.Executables["dash"] = ExecutablePin{Path: "/usr/../bin/dash", SHA256: "sha256:" + strings.Repeat("a", 64)}
-		},
-		"command with a path": func(p *Policy) { p.Evaluation.Executables["/usr/bin/dash"] = p.Evaluation.Executables["dash"] },
-		"timeout zero":        func(p *Policy) { p.Evaluation.MaxTimeoutSeconds = 0 },
-		"timeout too long":    func(p *Policy) { p.Evaluation.MaxTimeoutSeconds = 601 },
-		"output zero":         func(p *Policy) { p.Evaluation.MaxOutputBytes = 0 },
-		"output too large":    func(p *Policy) { p.Evaluation.MaxOutputBytes = 17 << 20 },
-		"ttl beyond an hour":  func(p *Policy) { p.Evaluation.TTLSeconds = 3601 },
-		"negative ttl":        func(p *Policy) { p.Evaluation.TTLSeconds = -1 },
+		"no pinned spec":         func(p *Policy) { p.Evaluation.PinnedSpecs = nil },
+		"malformed spec digest":  func(p *Policy) { p.Evaluation.PinnedSpecs[0].SpecDigest = bad },
+		"malformed suite digest": func(p *Policy) { p.Evaluation.PinnedSpecs[0].SuiteDigest = bad },
+		"no runner key":          func(p *Policy) { p.Evaluation.RunnerKeys = nil },
+		"malformed runner key":   func(p *Policy) { p.Evaluation.RunnerKeys = []string{bad} },
+		"timeout zero":           func(p *Policy) { p.Evaluation.Limits.TimeoutSeconds = 0 },
+		"timeout too long":       func(p *Policy) { p.Evaluation.Limits.TimeoutSeconds = 601 },
+		"memory too large":       func(p *Policy) { p.Evaluation.Limits.MaxMemoryMB = 4097 },
+		"pids missing":           func(p *Policy) { p.Evaluation.Limits.MaxPIDs = 0 },
+		"output too large":       func(p *Policy) { p.Evaluation.Limits.MaxOutputBytes = 17 << 20 },
+		"cpu missing":            func(p *Policy) { p.Evaluation.Limits.MaxCPUSeconds = 0 },
+		"no execution budget":    func(p *Policy) { p.Evaluation.Limits.MaxExecutions = 0 },
+		"budget too large":       func(p *Policy) { p.Evaluation.Limits.MaxExecutions = 257 },
+		"ttl beyond an hour":     func(p *Policy) { p.Evaluation.TTLSeconds = 3601 },
+		"negative ttl":           func(p *Policy) { p.Evaluation.TTLSeconds = -1 },
 	} {
 		p := evalPolicy(t)
 		mut(&p)

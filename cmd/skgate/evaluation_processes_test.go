@@ -36,6 +36,9 @@ const (
 	procAdminTok  = "proc-admin-token-0123456789"
 	procTree      = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	procPkg       = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	procSpec      = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	procSuite     = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	procRunner    = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
 )
 
 func freePort(t *testing.T) int {
@@ -84,10 +87,10 @@ type proc struct {
 	log *bytes.Buffer
 }
 
-func startSkgate(t *testing.T, bin, polFile, keyFile, dsn string) *proc {
+func startSkgate(t *testing.T, bin, polFile, keyFile, evalKeyFile, dsn string) *proc {
 	t.Helper()
 	port := freePort(t)
-	cmd := exec.Command(bin, "serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--storage", "postgres", "--dsn", dsn,
+	cmd := exec.Command(bin, "serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--evaluation-authorizer-key-file", evalKeyFile, "--storage", "postgres", "--dsn", dsn,
 		"--addr", fmt.Sprintf("127.0.0.1:%d", port), "--data-dir", t.TempDir())
 	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+procAdminTok, "SKGATE_RUNNER_TOKEN="+procRunnerTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+procIssuerTok)
 	var buf bytes.Buffer
@@ -126,7 +129,7 @@ func (p *proc) post(path, tok string, body any) (int, map[string]any) {
 	return resp.StatusCode, m
 }
 
-func TestEvaluationAuthorizationSingleUseAcrossTwoSkgateProcessesOnPostgres(t *testing.T) {
+func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *testing.T) {
 	dsn := startPostgres(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "skgate")
@@ -140,8 +143,8 @@ func TestEvaluationAuthorizationSingleUseAcrossTwoSkgateProcessesOnPostgres(t *t
 		Signatures: policy.SignaturePolicy{TrustedKeys: []attestation.TrustedKey{ek}},
 		Risk:       policy.RiskPolicy{Maximum: "low"},
 		Runtime:    policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
-		Evaluation: &policy.EvaluationPolicy{Environment: "assurance-eval", MaxTimeoutSeconds: 60, MaxOutputBytes: 1 << 20,
-			Executables: map[string]policy.ExecutablePin{"dash": {Path: "/usr/bin/dash", SHA256: "sha256:" + strings.Repeat("3", 64)}}},
+		Evaluation: &policy.EvaluationPolicy{Environment: "assurance-eval", PinnedSpecs: []policy.PinnedSpec{{SpecDigest: procSpec, SuiteDigest: procSuite}}, RunnerKeys: []string{procRunner},
+			Limits: policy.EvaluationLimits{TimeoutSeconds: 60, MaxMemoryMB: 256, MaxPIDs: 64, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 60, MaxExecutions: 16}},
 	}
 	pb, _ := json.Marshal(p)
 	polFile := filepath.Join(dir, "policy.json")
@@ -153,11 +156,16 @@ func TestEvaluationAuthorizationSingleUseAcrossTwoSkgateProcessesOnPostgres(t *t
 	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(sk)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a, b := startSkgate(t, bin, polFile, keyFile, dsn), startSkgate(t, bin, polFile, keyFile, dsn)
+	_, esk, _ := ed25519.GenerateKey(rand.Reader)
+	evalKeyFile := filepath.Join(dir, "evaluation-authorizer.key")
+	if err := os.WriteFile(evalKeyFile, []byte(hex.EncodeToString(esk)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, b := startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn), startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn)
 	procs := []*proc{a, b}
 
-	req := map[string]any{"RunID": "proc-run-1", "TaskID": "task-1", "ArtifactDigest": procTree, "PackageDigest": procPkg, "Command": "/usr/bin/dash",
-		"WorkspaceWrite": false, "TimeoutSeconds": 30, "MaxOutputBytes": 4096}
+	req := map[string]any{"run_id": "proc-run-1", "task_id": "task-1", "artifact_digest": procTree, "package_digest": procPkg, "spec_digest": procSpec, "suite_digest": procSuite,
+		"runner_key_id": procRunner, "artifact_author": "jwt:alice", "spec_author": "jwt:bob", "workspace_write": false}
 
 	// Issuance race: the same run asked from both processes at once yields exactly one authorization.
 	var wg sync.WaitGroup
@@ -200,52 +208,46 @@ func TestEvaluationAuthorizationSingleUseAcrossTwoSkgateProcessesOnPostgres(t *t
 		authID = id
 	}
 
-	// Consumption race: 24 distinct attempts, spread over both processes. Exactly one wins.
-	var mu sync.Mutex
-	wins, refused := 0, 0
-	for i := 0; i < 24; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			code, m := procs[i%2].post("/api/v1/execution-authorizations/"+authID+"/consume", procRunnerTok, map[string]any{
-				"run_id": "proc-run-1", "attempt_id": fmt.Sprintf("attempt-proc-%016d", i), "artifact_digest": procPkg, "environment": "assurance-eval"})
-			mu.Lock()
-			defer mu.Unlock()
-			switch code {
-			case 200:
-				wins++
-			case 409:
-				if e, _ := m["error"].(map[string]any); e != nil && e["code"] == "SKGATE-AUTHORIZATION-CONSUMED" {
-					refused++
-				}
-			default:
-				t.Errorf("unexpected consume status %d: %v", code, m)
-			}
-		}(i)
-	}
-	wg.Wait()
-	if wins != 1 || refused != 23 {
-		t.Fatalf("24 concurrent attempts over two skgate processes: %d won, %d refused as consumed; want exactly 1 and 23\nA:%s\nB:%s", wins, refused, a.log.String(), b.log.String())
+	// skgate keeps no consumption ledger for Evaluation Authorizations (the runner and skrun spend their own): neither process will consume, complete or
+	// even know it as an execution authorization.
+	for i, pr := range procs {
+		if code, _ := pr.post("/api/v1/execution-authorizations/"+authID+"/consume", procRunnerTok, map[string]any{
+			"run_id": "proc-run-1", "attempt_id": fmt.Sprintf("attempt-proc-%016d", i), "artifact_digest": procPkg, "environment": "assurance-eval"}); code != 404 {
+			t.Fatalf("process %d consumed an Evaluation Authorization: %d", i, code)
+		}
 	}
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var n int
-	if err := db.QueryRow("SELECT COUNT(*) FROM authorization_consumptions WHERE authorization_id = $1", authID).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("consumption rows in PostgreSQL = %d (err %v), want exactly 1", n, err)
-	}
-	var decisions int
-	if err := db.QueryRow("SELECT COUNT(*) FROM decisions").Scan(&decisions); err != nil || decisions != 0 {
-		t.Fatalf("decisions rows = %d (err %v): issuing and consuming an evaluation authorization must mint no decision", decisions, err)
-	}
-	// A later replay of the authorization (a new attempt) from either process is refused too.
-	for i, pr := range procs {
-		code, _ := pr.post("/api/v1/execution-authorizations/"+authID+"/consume", procRunnerTok, map[string]any{
-			"run_id": "proc-run-1", "attempt_id": fmt.Sprintf("attempt-late-%016d", i), "artifact_digest": procPkg, "environment": "assurance-eval"})
-		if code != 409 {
-			t.Fatalf("replay via process %d: %d, want 409", i, code)
+	count := func(q string, args ...any) int {
+		var n int
+		if err := db.QueryRow(q, args...).Scan(&n); err != nil {
+			t.Fatal(err)
 		}
+		return n
+	}
+	if n := count("SELECT COUNT(*) FROM execution_authorizations WHERE run_id = $1", "proc-run-1"); n != 1 {
+		t.Fatalf("authorization rows for the run = %d, want exactly 1", n)
+	}
+	if n := count("SELECT COUNT(*) FROM authorization_consumptions"); n != 0 {
+		t.Fatalf("consumption rows = %d, want 0", n)
+	}
+	if n := count("SELECT COUNT(*) FROM decisions"); n != 0 {
+		t.Fatalf("decisions rows = %d: issuing an Evaluation Authorization must mint no decision", n)
+	}
+	// both processes return the same stored pair
+	var pairs []string
+	for _, pr := range procs {
+		code, m := pr.post("/api/v1/evaluation-authorizations", procIssuerTok, req)
+		if code != 200 || m["existing"] != true {
+			t.Fatalf("repeat via a second process: %d %v", code, m)
+		}
+		b, _ := json.Marshal(m["skrun_authorization"])
+		pairs = append(pairs, string(b))
+	}
+	if pairs[0] != pairs[1] {
+		t.Fatal("the two processes returned different authorizations for one run")
 	}
 }

@@ -202,6 +202,9 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			switch {
 			case derr != nil:
 				deny(code, derr.Error())
+			case derr == nil && res.Bridge != NativeEvaluationBridge:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-NON-NATIVE", "the evaluation did not run in skrun's native evaluation mode (bridge "+res.Bridge+"): only native evaluations count")
 			case res.Check == EvaluationSkipped:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-INCOMPLETE", "the verified evaluation did not execute every required case with sufficient coverage")

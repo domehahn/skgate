@@ -149,6 +149,6 @@ anything. If an upgrade blocks a deployment:
 * New key purpose `evaluation-verifier` (`signatures.trusted_keys`): the only purpose that may sign a skeval Verified Evaluation. It must not share key
   material with any other purpose.
 * New optional policy members: `assurance.require_evaluation` (needs at least one `evaluation-verifier` key) and `evaluation` (assurance mode of the issuer:
-  `environment` `assurance-*`, pinned `executables`, limits). `assurance-*` can no longer appear in `environments`.
+  `environment` `assurance-*`, `pinned_specs`, `runner_keys`, `limits`; needs `--evaluation-authorizer-key-file`, a key distinct from the decision key). `assurance-*` can no longer appear in `environments`.
 * New role `evaluation-issuer` and token `SKGATE_EVALUATION_ISSUER_TOKEN` (distinct from every other token).
 * Existing policies and requests are unchanged. See [EVALUATION_ISSUER.md](EVALUATION_ISSUER.md).

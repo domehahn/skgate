@@ -32,20 +32,39 @@ type Policy struct {
 	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
 }
 
-// EvaluationPolicy configures the Evaluation Issuer: single-use execution authorizations that let skeval run ONE unadmitted artifact in an isolated
-// assurance environment. Nothing here can promote: the environment must be assurance-* and is never an admission environment.
+// EvaluationPolicy configures the Evaluation Authorization issuer (assurance mode): skgate, as the assurance authority, signs the twin Evaluation
+// Authorizations skeval and skrun consume (skeval docs/EVALUATION_AUTHORIZATION.md). It issues NO execution authorization and no decision. Nothing here
+// can promote: the environment must be assurance-* and is never an admission environment.
 type EvaluationPolicy struct {
 	// Environment is the one assurance-* environment this issuer serves; it must not appear in policy.environments.
 	Environment string `json:"environment"`
-	// Executables pins the (only) commands an evaluation run may start, by basename, to the resolved binary skrun must execute. At least one; required.
-	Executables map[string]ExecutablePin `json:"executables"`
-	// MaxTimeoutSeconds and MaxOutputBytes bound what a caller may request (the request may ask for less).
-	MaxTimeoutSeconds int   `json:"max_timeout_seconds"`
-	MaxOutputBytes    int64 `json:"max_output_bytes"`
+	// PinnedSpecs are the (spec digest, suite digest) pairs a run may be authorized for: the specification is reviewed and pinned here, an
+	// authorization for any other specification is refused. At least one.
+	PinnedSpecs []PinnedSpec `json:"pinned_specs"`
+	// RunnerKeys are the evaluation-runner key ids (sha256:<hex>) authorizations may be issued to. At least one.
+	RunnerKeys []string `json:"runner_keys"`
+	// Limits are the ceilings written into every authorization (the specification may ask for less, never more).
+	Limits EvaluationLimits `json:"limits"`
 	// AllowWorkspaceWrite lets a caller request a writable workspace. Default false.
 	AllowWorkspaceWrite bool `json:"allow_workspace_write,omitempty"`
 	// TTLSeconds is the validity of an issued authorization (default 600, at most 3600).
 	TTLSeconds int `json:"ttl_seconds,omitempty"`
+}
+
+// PinnedSpec is one reviewed evaluation specification.
+type PinnedSpec struct {
+	SpecDigest  string `json:"spec_digest"`
+	SuiteDigest string `json:"suite_digest"`
+}
+
+// EvaluationLimits mirror skeval's evalauth.Limits.
+type EvaluationLimits struct {
+	TimeoutSeconds int   `json:"timeout_seconds"`
+	MaxMemoryMB    int   `json:"max_memory_mb"`
+	MaxPIDs        int   `json:"max_pids"`
+	MaxOutputBytes int64 `json:"max_output_bytes"`
+	MaxCPUSeconds  int   `json:"max_cpu_seconds"`
+	MaxExecutions  int   `json:"max_executions"`
 }
 
 // AssuranceEnvironmentPrefix is the mandatory name prefix of every evaluation environment.
@@ -231,25 +250,26 @@ func (p Policy) validateEvaluation() error {
 		return fmt.Errorf("evaluation.environment must be an %s<name> environment", AssuranceEnvironmentPrefix)
 	}
 	// (policy.environments may not contain assurance-* names at all, checked in Validate, so this environment is never an admission environment.)
-	if len(ev.Executables) == 0 {
-		return fmt.Errorf("evaluation.executables must pin at least one command")
+	if len(ev.PinnedSpecs) == 0 {
+		return fmt.Errorf("evaluation.pinned_specs must pin at least one reviewed specification")
 	}
-	for name, pin := range ev.Executables {
-		if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/ \t") {
-			return fmt.Errorf("evaluation.executables[%q]: the key must be a command basename", name)
-		}
-		if !strings.HasPrefix(pin.Path, "/") || strings.Contains(pin.Path, "..") || filepath.Base(pin.Path) == "" {
-			return fmt.Errorf("evaluation.executables[%s]: path must be an absolute, resolved path", name)
-		}
-		if !sha256Pin.MatchString(pin.SHA256) {
-			return fmt.Errorf("evaluation.executables[%s]: sha256 (sha256:<64 hex>) is required: an evaluation never runs an unpinned binary", name)
+	for i, ps := range ev.PinnedSpecs {
+		if !sha256Pin.MatchString(ps.SpecDigest) || !sha256Pin.MatchString(ps.SuiteDigest) {
+			return fmt.Errorf("evaluation.pinned_specs[%d]: spec_digest and suite_digest must be sha256:<64 hex>", i)
 		}
 	}
-	if ev.MaxTimeoutSeconds <= 0 || ev.MaxTimeoutSeconds > 600 {
-		return fmt.Errorf("evaluation.max_timeout_seconds must be between 1 and 600")
+	if len(ev.RunnerKeys) == 0 {
+		return fmt.Errorf("evaluation.runner_keys must list at least one evaluation-runner key id")
 	}
-	if ev.MaxOutputBytes <= 0 || ev.MaxOutputBytes > 16<<20 {
-		return fmt.Errorf("evaluation.max_output_bytes must be between 1 and 16 MiB")
+	for _, k := range ev.RunnerKeys {
+		if !sha256Pin.MatchString(k) {
+			return fmt.Errorf("evaluation.runner_keys: %q is not a key id sha256:<64 hex>", k)
+		}
+	}
+	l := ev.Limits
+	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||
+		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 || l.MaxExecutions < 1 || l.MaxExecutions > 256 {
+		return fmt.Errorf("evaluation.limits: every limit is required and must be inside timeout 1-600 s, memory 1-4096 MB, pids 1-512, output 1 B-16 MiB, cpu 1-600 s, executions 1-256")
 	}
 	if ev.TTLSeconds < 0 || ev.TTLSeconds > MaxEvaluationTTLSeconds {
 		return fmt.Errorf("evaluation.ttl_seconds must be between 1 and %d", MaxEvaluationTTLSeconds)

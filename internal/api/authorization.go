@@ -210,6 +210,12 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.evaluator.Now().UTC().Truncate(time.Second)
+	// Only execution authorizations (issued from an admission decision) are consumable. The ledger also holds Evaluation Authorization records (no
+	// decision behind them); skgate never consumes or signs a consumption for those: single use is spent by the runner and skrun in their own ledgers.
+	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil && a.DecisionID == "" {
+		writeErr(w, 404, "SKGATE-AUTHORIZATION-UNKNOWN", "no such execution authorization")
+		return
+	}
 	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{
 		AuthorizationID: r.PathValue("id"), RunID: in.RunID, AttemptID: in.AttemptID, ArtifactDigest: in.ArtifactDigest, Environment: in.Environment,
 		ConsumedBy: principalFrom(r).Subject, Now: now,
@@ -262,6 +268,10 @@ func (s *Server) completeAuthorization(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AttemptID == "" || in.Result == "" || len(in.Result) > 64 || len(in.ReceiptDigest) > 128 {
 		writeErr(w, 400, "SKGATE-COMPLETE-INVALID", "attempt_id and result (and an optional receipt_digest) are required")
+		return
+	}
+	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil && a.DecisionID == "" {
+		writeErr(w, 404, "SKGATE-COMPLETE-REFUSED", "no such execution authorization")
 		return
 	}
 	if err := s.store.CompleteAuthorization(r.PathValue("id"), in.AttemptID, in.Result, in.ReceiptDigest, s.evaluator.Now()); err != nil {

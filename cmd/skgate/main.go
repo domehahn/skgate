@@ -708,6 +708,7 @@ func runServe(args []string) error {
 	audience := fs.String("oidc-audience", os.Getenv("SKGATE_OIDC_AUDIENCE"), "expected OIDC JWT audience (aud)")
 	prod := fs.Bool("production", false, "fail closed: refuse test-only policy switches, require a decision key")
 	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "hex Ed25519 private key that signs ALLOW decisions (Decision Contract v1); required with --production")
+	evalKeyFile := fs.String("evaluation-authorizer-key-file", os.Getenv("SKGATE_EVALUATION_AUTHORIZER_KEY_FILE"), "hex Ed25519 private key that signs Evaluation Authorizations (assurance mode, policy.evaluation); must differ from the decision key")
 	ttl := fs.Duration("decision-ttl", 24*time.Hour, "validity of a decision (never longer than the signed evidence)")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "allow a NON-production server to listen beyond the loopback interface (unsafe)")
 	if err := fs.Parse(args); err != nil {
@@ -756,6 +757,22 @@ func runServe(args []string) error {
 		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex())
 	}
 	srvAPI := api.New(ev, st, token, *prod, logger)
+	if p.Evaluation != nil {
+		if *evalKeyFile == "" {
+			return errors.New("policy.evaluation is configured: --evaluation-authorizer-key-file is required (a key distinct from the decision key)")
+		}
+		es, err := contract.LoadSigner(*evalKeyFile, "skgate-evaluation-authorizer")
+		if err != nil {
+			return err
+		}
+		if signer != nil && es.KeyID() == signer.KeyID() {
+			return errors.New("the evaluation-authorizer key must not be the decision key")
+		}
+		srvAPI.WithEvaluationSigner(es)
+		logger.Info("evaluation authorizer enabled", "key_id", es.KeyID(), "public_key_hex", es.PublicKeyHex())
+	} else if *evalKeyFile != "" {
+		return errors.New("--evaluation-authorizer-key-file without policy.evaluation")
+	}
 	authenticator, err := buildAuthenticator(token, *issuer, *audience, os.Getenv)
 	if err != nil {
 		return err

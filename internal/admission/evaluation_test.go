@@ -22,7 +22,7 @@ func verifiedEvaluation(pkg, tree string, now time.Time) map[string]any {
 		"record_digest":  "sha256:" + strings.Repeat("1", 64), "spec_digest": "sha256:" + strings.Repeat("2", 64), "suite_digest": "sha256:" + strings.Repeat("3", 64),
 		"authorization_id": "ea-1", "authorization_digest": "sha256:" + strings.Repeat("4", 64), "task_id": "t", "run_id": "r",
 		"runner_key_id": "sha256:" + strings.Repeat("5", 64), "runner_identity": "runner", "runner_version": "1", "runner_digest": "sha256:" + strings.Repeat("6", 64),
-		"harness_digest": "sha256:" + strings.Repeat("7", 64), "isolation_backend": "skrun", "isolation_bridge": "skrun-production-envelope",
+		"harness_digest": "sha256:" + strings.Repeat("7", 64), "isolation_backend": "skrun", "isolation_bridge": "skrun-evaluation-mode",
 		"policy_digest": "sha256:" + strings.Repeat("8", 64), "verifier_policy_digest": "sha256:" + strings.Repeat("9", 64), "model_mode": "scripted",
 		"counts":                map[string]any{"required": 6, "executed": 6, "passed": 6, "failed": 0, "skipped": 0, "errors": 0},
 		"coverage_sufficient":   true,
@@ -298,3 +298,17 @@ func decodeB64(t *testing.T, s string) string {
 }
 
 func encodeB64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+// Only an evaluation that ran in skrun's native evaluation mode counts; the interim production-envelope bridge (or anything else) is refused.
+func TestOnlyNativeEvaluationsCount(t *testing.T) {
+	e := newEvalFx(t)
+	for _, bridge := range []string{"skrun-production-envelope", "fake-test", ""} {
+		d := e.evaluate(e.request(e.good(t, func(m map[string]any) { m["isolation_bridge"] = bridge }), evalTree), "")
+		if d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-NON-NATIVE") || d.SignedDecision != nil {
+			t.Errorf("bridge %q: %s %v", bridge, d.Decision, d.Reasons)
+		}
+	}
+	if d := e.evaluate(e.request(e.good(t, nil), evalTree), ""); d.Decision != Allow {
+		t.Fatalf("native: %s %v", d.Decision, d.Reasons)
+	}
+}
