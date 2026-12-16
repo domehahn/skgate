@@ -65,6 +65,21 @@ type Payload struct {
 	RuntimePolicy  RuntimePolicy `json:"runtime_policy"`
 }
 
+// SignStatement signs a store-integrity statement (epoch records, chain anchors) with the decision key. The domain string separates these
+// signatures from DSSE decision envelopes: a signature over a statement is never valid as anything else, and the other way round.
+func (s *Signer) SignStatement(domain string, msg []byte) []byte {
+	return ed25519.Sign(s.priv, statementBytes(domain, msg))
+}
+
+// VerifyStatement checks a signature made by SignStatement.
+func VerifyStatement(pub ed25519.PublicKey, domain string, msg, sig []byte) bool {
+	return len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, statementBytes(domain, msg), sig)
+}
+
+func statementBytes(domain string, msg []byte) []byte {
+	return append([]byte("skgate-statement/v1\x00"+domain+"\x00"), msg...)
+}
+
 // Signer holds the Ed25519 decision key.
 type Signer struct {
 	priv   ed25519.PrivateKey

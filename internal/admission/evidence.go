@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
@@ -43,8 +44,24 @@ type SecurityEvidenceV1 struct {
 	Assurance struct {
 		ClosureState string `json:"closure_state"`
 	} `json:"assurance"`
-	Capabilities   []string  `json:"capabilities"`
-	Complete       bool      `json:"complete"`
+	Capabilities []string `json:"capabilities"`
+	Complete     bool     `json:"complete"`
+	// The pipeline members (skil evidence-pipeline/v1) that skgate re-checks semantically; absent in legacy evidence.
+	Checks []struct {
+		ID           string `json:"id"`
+		Required     bool   `json:"required"`
+		Outcome      string `json:"outcome"`
+		ResultDigest string `json:"result_digest"`
+	} `json:"checks,omitempty"`
+	Findings []struct {
+		Severity   string `json:"severity"`
+		Suppressed bool   `json:"suppressed"`
+	} `json:"findings,omitempty"`
+	Pipeline *struct {
+		Profile       string `json:"profile"`
+		PolicyVersion string `json:"policy_version"`
+		SignerKeyID   string `json:"signer_key_id"`
+	} `json:"pipeline,omitempty"`
 	IssuedAt       time.Time `json:"issued_at"`
 	ExpiresAt      time.Time `json:"expires_at"`
 	EvidenceDigest string    `json:"evidence_digest"`
@@ -66,6 +83,10 @@ type Assurance struct {
 	Signed          bool
 	// TreeDigest is the signed subject.tree_digest ("" when the evidence carries none).
 	TreeDigest string
+	// SemanticallyChecked is true when the evidence carried the pipeline members and they were re-checked (checks vs complete, findings vs counts, signer).
+	SemanticallyChecked bool
+	// EvaluationCheck / EvaluationResultDigest are the `evaluation` check as the evidence states it.
+	EvaluationCheck, EvaluationResultDigest string
 	// ReviewOnly is true when the evidence is not CLEAR only because skil's verdict is REVIEW (status PASS or WARN, closure not UNSAFE): the
 	// one outcome policy.assurance.review_requires_approval turns into an approval case.
 	ReviewOnly bool
@@ -146,23 +167,34 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 			return Assurance{}, "SKGATE-EVIDENCE-PAYLOAD-INVALID", fmt.Errorf("signed subject.tree_digest: %w", err)
 		}
 	}
+	semantic := false
+	evalCheck, evalDigest := "", ""
+	if ev.Pipeline != nil || len(ev.Checks) > 0 {
+		var code string
+		var serr error
+		if evalCheck, evalDigest, code, serr = semanticChecks(&ev, res.KeyID); serr != nil {
+			return Assurance{}, code, serr
+		}
+		semantic = true
+	}
 	passed := ev.Scan.Status == "PASS" && ev.Scan.Verdict == "CLEAR" && ev.Assurance.ClosureState != "UNSAFE"
 	reviewOnly := !passed && (ev.Scan.Status == "PASS" || ev.Scan.Status == "WARN") && ev.Scan.Verdict == "REVIEW" && ev.Assurance.ClosureState != "UNSAFE"
 	return Assurance{
-		Provider:        ev.Provider,
-		ProviderVersion: ev.ProviderVersion,
-		IssuedAt:        ev.IssuedAt.UTC(),
-		ExpiresAt:       ev.ExpiresAt.UTC(),
-		Complete:        ev.Complete,
-		Passed:          passed,
-		ReviewOnly:      reviewOnly,
-		TreeDigest:      ev.Subject.TreeDigest,
-		Risk:            RiskFromCounts(ev.Scan.CriticalCount, ev.Scan.HighCount, ev.Scan.MediumCount),
-		Capabilities:    caps,
-		EvidenceDigest:  ev.EvidenceDigest,
-		SubjectName:     ev.Subject.Name,
-		SignerKeyID:     res.KeyID,
-		Signed:          true,
+		Provider:            ev.Provider,
+		ProviderVersion:     ev.ProviderVersion,
+		IssuedAt:            ev.IssuedAt.UTC(),
+		ExpiresAt:           ev.ExpiresAt.UTC(),
+		Complete:            ev.Complete,
+		Passed:              passed,
+		ReviewOnly:          reviewOnly,
+		TreeDigest:          ev.Subject.TreeDigest,
+		SemanticallyChecked: semantic, EvaluationCheck: evalCheck, EvaluationResultDigest: evalDigest,
+		Risk:           RiskFromCounts(ev.Scan.CriticalCount, ev.Scan.HighCount, ev.Scan.MediumCount),
+		Capabilities:   caps,
+		EvidenceDigest: ev.EvidenceDigest,
+		SubjectName:    ev.Subject.Name,
+		SignerKeyID:    res.KeyID,
+		Signed:         true,
 	}, "", nil
 }
 
@@ -207,4 +239,71 @@ func unsignedAssurance(c Evidence) Assurance {
 	a.Complete = c.Complete != nil && *c.Complete
 	a.Passed = c.Passed != nil && *c.Passed
 	return a
+}
+
+// pipelineBaseline is skil's fixed required-check set (skil.required-checks/v1). skgate does not trust the `complete` member: it derives it.
+var pipelineBaseline = []string{"static-scan", "dependency-analysis", "vulnerability-lookup", "malware-signatures", "capability-analysis", "assurance-closure", "evaluation", "package-signature", "provenance"}
+
+// semanticChecks re-derives from the signed payload what the signature merely covers: `complete` from the checks (every baseline check exactly once,
+// required, executed), the severity counts from the findings, and the signer from the pipeline record. A payload whose members contradict each other is
+// refused, whoever signed it. It returns the `evaluation` check outcome and result digest as stated.
+func semanticChecks(ev *SecurityEvidenceV1, signerKeyID string) (evalOutcome, evalDigest, code string, err error) {
+	const bad = "SKGATE-EVIDENCE-SEMANTICS"
+	if ev.Pipeline == nil || ev.Pipeline.Profile != "skil.evidence-pipeline/v1" || ev.Pipeline.PolicyVersion != "skil.required-checks/v1" {
+		return "", "", bad, errors.New("evidence carries checks but not a recognised pipeline profile / required-checks policy")
+	}
+	seen := map[string]int{}
+	derived := true
+	for _, c := range ev.Checks {
+		seen[c.ID]++
+		switch c.Outcome {
+		case "executed":
+		case "skipped", "failed":
+			derived = false
+		default:
+			return "", "", bad, fmt.Errorf("check %q has unknown outcome %q", c.ID, c.Outcome)
+		}
+		if !c.Required {
+			derived = false
+		}
+		if c.ID == "evaluation" {
+			evalOutcome, evalDigest = c.Outcome, c.ResultDigest
+		}
+	}
+	for _, id := range pipelineBaseline {
+		if seen[id] != 1 {
+			derived = false
+		}
+	}
+	for id, n := range seen {
+		if n > 1 || !slices.Contains(pipelineBaseline, id) {
+			derived = false // a duplicate or unknown check never makes evidence complete
+		}
+	}
+	if derived != ev.Complete {
+		return "", "", bad, fmt.Errorf("complete=%v contradicts the checks (derived %v)", ev.Complete, derived)
+	}
+	var crit, high, med, low int
+	for _, f := range ev.Findings {
+		if f.Suppressed {
+			continue
+		}
+		switch strings.ToLower(f.Severity) {
+		case "critical":
+			crit++
+		case "high":
+			high++
+		case "medium":
+			med++
+		case "low":
+			low++
+		}
+	}
+	if crit != ev.Scan.CriticalCount || high != ev.Scan.HighCount || med != ev.Scan.MediumCount || low != ev.Scan.LowCount {
+		return "", "", bad, errors.New("the severity counts contradict the findings")
+	}
+	if strings.HasPrefix(signerKeyID, "sha256:") && ev.Pipeline.SignerKeyID != "" && ev.Pipeline.SignerKeyID != signerKeyID {
+		return "", "", bad, errors.New("pipeline.signer_key_id is not the key that signed the envelope")
+	}
+	return evalOutcome, evalDigest, "", nil
 }

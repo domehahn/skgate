@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
@@ -97,8 +98,15 @@ func (s *SQLStore) ConsumeAuthorization(in ConsumeInput) (res ConsumeResult, err
 	}()
 	// Lock order: digest advisory lock, then the authorization row. The digest comes from the caller; if it is wrong the binding check below
 	// refuses without consuming, so locking the wrong digest only costs contention.
-	if err = lockDigest(tx, in.ArtifactDigest); err != nil {
-		return ConsumeResult{}, err
+	lockIDs := append([]string{in.ArtifactDigest}, in.ExtraRevocationIDs...)
+	sort.Strings(lockIDs) // one global order: a revoke of one id and a consume locking several cannot deadlock
+	for i, id := range lockIDs {
+		if i > 0 && id == lockIDs[i-1] {
+			continue
+		}
+		if err = lockDigest(tx, id); err != nil {
+			return ConsumeResult{}, err
+		}
 	}
 	a, err := scanAuth(tx.QueryRow(authSelect+" WHERE id = $1 FOR UPDATE", in.AuthorizationID))
 	if err != nil {
@@ -112,13 +120,23 @@ func (s *SQLStore) ConsumeAuthorization(in ConsumeInput) (res ConsumeResult, err
 	case a.ArtifactDigest != in.ArtifactDigest || a.Environment != in.Environment:
 		return ConsumeResult{}, ErrAuthorizationBinding
 	}
-	var n int
-	if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
- + (SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2))`, a.ArtifactDigest, a.Environment).Scan(&n); err != nil {
-		return ConsumeResult{}, fmt.Errorf("revocation state unavailable: %w", err)
+	// An authorization issued before the store epoch took effect predates a restore or reset of the database: it is never consumable.
+	epoch, err := readEpoch(tx)
+	if err != nil {
+		return ConsumeResult{}, fmt.Errorf("store epoch unavailable: %w", err)
 	}
-	if n > 0 {
-		return ConsumeResult{}, ErrAuthorizationRevoked
+	if a.IssuedAt.Before(epoch.EffectiveAt) {
+		return ConsumeResult{}, ErrAuthorizationBeforeEpoch
+	}
+	for _, id := range append([]string{a.ArtifactDigest}, in.ExtraRevocationIDs...) {
+		var n int
+		if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
+ + (SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2))`, id, a.Environment).Scan(&n); err != nil {
+			return ConsumeResult{}, fmt.Errorf("revocation state unavailable: %w", err)
+		}
+		if n > 0 {
+			return ConsumeResult{}, ErrAuthorizationRevoked
+		}
 	}
 	var c Consumption
 	var completed sql.NullTime
@@ -134,10 +152,17 @@ FROM authorization_consumptions WHERE authorization_id = $1 AND attempt_id = $2`
 			c.CompletedAt = &t
 		}
 		c.Result, c.ReceiptDigest = result.String, receipt.String
+		// A replay reports the current head so that its anchor is written too: a consume answer is never sent before an anchor at least as new
+		// as the consumption it reports exists (the first answer may have been lost before its anchor was written).
+		head, herr := readHead(tx)
+		if herr != nil {
+			return ConsumeResult{}, herr
+		}
+		head.Epoch = epoch.Epoch
 		if err = tx.Commit(); err != nil {
 			return ConsumeResult{}, err
 		}
-		return ConsumeResult{Authorization: a, Consumption: c, Replay: true}, nil
+		return ConsumeResult{Authorization: a, Consumption: c, Replay: true, Chain: head}, nil
 	case !errors.Is(err, sql.ErrNoRows):
 		return ConsumeResult{}, err
 	}
@@ -155,10 +180,14 @@ FROM authorization_consumptions WHERE authorization_id = $1 AND attempt_id = $2`
 		c.AuthorizationID, c.AttemptID, c.RunID, c.UseNumber, c.ConsumedAt, c.ConsumedBy); err != nil {
 		return ConsumeResult{}, err
 	}
+	head, err := appendChain(tx, epoch.Epoch, c)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
 	if err = tx.Commit(); err != nil {
 		return ConsumeResult{}, err
 	}
-	return ConsumeResult{Authorization: a, Consumption: c}, nil
+	return ConsumeResult{Authorization: a, Consumption: c, Chain: head}, nil
 }
 
 func (s *SQLStore) CompleteAuthorization(authorizationID, attemptID, result, receiptDigest string, now time.Time) error {

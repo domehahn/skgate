@@ -82,9 +82,12 @@ mode. A non-production server listens on loopback only unless `--allow-non-loopb
   verified against the `signatures.trusted_keys` whose `purpose` is `evidence-provider` (a key trusted for another purpose is refused);
   request-body claims are ignored or, if stated, must match (mismatch = DENY). No signed evidence = DENY.
   See [docs/EVIDENCE_AND_IDENTITY.md](docs/EVIDENCE_AND_IDENTITY.md).
-* Every trusted key has exactly one `purpose` (`evidence-provider`, `builder`, `approver`) and an optional scope (environments, tenants,
+* Every trusted key has exactly one `purpose` (`evidence-provider`, `builder`, `approver`, `evaluation-verifier`) and an optional scope (environments, tenants,
   artifact namespaces). **Breaking:** policies whose keys have no purpose do not load; see [docs/MIGRATION.md](docs/MIGRATION.md) and run
   `skgate policy validate --dir <tree>`.
+* An evaluation result counts only as a skeval **Verified Evaluation** (`evidence.verified_evaluation`, DSSE `application/vnd.skeval.verified-evaluation.v1+json`) signed by a key
+  with purpose `evaluation-verifier`; `assurance.require_evaluation` makes it a precondition of ALLOW and skgate re-derives the `evaluation` check
+  (executed / skipped / failed) from it, bound to the package digest and the signed tree digest. See [docs/EVALUATION_ISSUER.md](docs/EVALUATION_ISSUER.md).
 * Approvals are signed records by `approver` keys (`capabilities.approver_keys` or `trusted_keys` with that purpose); a string list never approves.
 * Every ALLOW from signed evidence carries `signed_decision`, a **Decision Contract v1** envelope (Ed25519 over the raw payload bytes) that
   `skrun` can verify, but that **admission decision authorizes no execution**. A run needs an **execution authorization**
@@ -103,6 +106,7 @@ mode. A non-production server listens on loopback only unless `--allow-non-loopb
 | `/api/v1/revocations` | `POST` | `admin` | Emergency revoke skill artifact digest |
 | `/api/v1/revocations` | `GET` | `viewer` / `admin` | List active environment revocations |
 | `/api/v1/decisions` | `GET` | `auditor` / `admin` | Retrieve historical admission audit records |
+| `/api/v1/evaluation-authorizations` | `POST` | `evaluation-issuer` / `admin` | Assurance mode: the twin skeval Evaluation Authorizations for ONE evaluation run (no execution authorization, no decision), see [docs/EVALUATION_ISSUER.md](docs/EVALUATION_ISSUER.md) |
 | `/api/v1/decisions/{id}/status` | `GET` | any authenticated role | Revocation / expiry re-check of an issued decision |
 | `/healthz` | `GET` | *Public* | Liveness probe |
 | `/readyz` | `GET` | *Public* | Readiness probe |
