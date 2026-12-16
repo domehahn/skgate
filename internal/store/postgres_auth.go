@@ -128,11 +128,6 @@ func (s *SQLStore) ConsumeAuthorization(in ConsumeInput) (res ConsumeResult, err
 	if a.IssuedAt.Before(epoch.EffectiveAt) {
 		return ConsumeResult{}, ErrAuthorizationBeforeEpoch
 	}
-	var n int
-	if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
- + (SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2))`, a.ArtifactDigest, a.Environment).Scan(&n); err != nil {
-		return ConsumeResult{}, fmt.Errorf("revocation state unavailable: %w", err)
-	}
 	for _, id := range append([]string{a.ArtifactDigest}, in.ExtraRevocationIDs...) {
 		var n int
 		if err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2))
