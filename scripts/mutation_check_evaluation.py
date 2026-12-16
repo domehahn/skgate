@@ -54,7 +54,7 @@ M = [
     ("issuer: secrets granted", "internal/api/evaluation.go", "Secrets: []string{},", 'Secrets: []string{"TOKEN"},', API, False),
     ("issuer: authorization carries a production environment", "internal/api/evaluation.go", "Purpose: \"evaluation\", Environment: ev.Environment, Audience: audience,", "Purpose: \"evaluation\", Environment: \"production\", Audience: audience,", API, False),
     ("issuer: timeout limit not carried", "internal/api/evaluation.go", "TimeoutSeconds: ev.Limits.TimeoutSeconds,", "TimeoutSeconds: 0,", API, False),
-    ("issuer: execution budget not carried", "internal/api/evaluation.go", "MaxExecutions: ev.Limits.MaxExecutions}},", "MaxExecutions: 0}},", API, False),
+    ("issuer: execution budget not carried", "internal/api/evaluation.go", "MaxExecutions: ev.Limits.MaxExecutions}, Executables:", "MaxExecutions: 0}, Executables:", API, False),
     ("issuer: not bound to the tree digest", "internal/api/evaluation.go", "ArtifactDigest: in.ArtifactDigest, PackageDigest: in.PackageDigest, SpecDigest", "ArtifactDigest: in.PackageDigest, PackageDigest: in.PackageDigest, SpecDigest", API, False),
     ("issuer: spec not pinned accepted", "internal/api/evaluation.go", "if !pinned(ev.PinnedSpecs, in.SpecDigest, in.SuiteDigest) {", "if false {", API, False),
     ("issuer: unlisted runner key accepted", "internal/api/evaluation.go", "if !slices.Contains(ev.RunnerKeys, in.RunnerKeyID) {", "if false {", API, False),
@@ -74,7 +74,7 @@ M = [
     ("issuer: pinned executables not carried", "internal/api/evaluation.go", ", Executables: exePins(ev.Executables)},", "},", API, False),
     ("admission: stand-in evaluation counts", "internal/admission/evaluator.go", "case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter &&", "case false && res.HarnessAdapter != ScriptedHarnessAdapter &&", ADM, False),
     ("admission: stand-in accepted for any environment", "internal/admission/evaluator.go", "slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)", "true", ADM, False),
-    ("policy: production accepts stand-in environments", "internal/policy/policy.go", "if len(p.Assurance.StandInEnvironments) > 0 {", "if false {", ADM + " " + POL, False),
+    ("policy: production accepts stand-in environments", "internal/policy/policy.go", "if len(p.Assurance.StandInEnvironments) > 0 {", "if false {", POL, False),
     ("policy: stand-in environment named production accepted", "internal/policy/policy.go", 'case "production", "prod":\n\t\t\treturn fmt.Errorf("assurance.stand_in_environments', 'case "\x00":\n\t\t\treturn fmt.Errorf("assurance.stand_in_environments', ADM + " " + POL, False),
     # cycle 2: production trust registry, atomic revocation at consume, semantic evidence verification, trust bundle rollback protection
     ("production: trust bundle not required", "internal/policy/policy.go", "if !p.Signatures.TrustBundle {\n\t\treturn fmt.Errorf(\"production requires", "if false {\n\t\treturn fmt.Errorf(\"production requires", "./cmd/skgate -run ProductionRefuses", False),
