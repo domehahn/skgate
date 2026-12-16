@@ -61,7 +61,7 @@ func newEvalFixture(t *testing.T, mutate func(*policy.Policy)) evalFixture {
 		Signatures: policy.SignaturePolicy{TrustedKeys: []attestation.TrustedKey{key}},
 		Risk:       policy.RiskPolicy{Maximum: "low"},
 		Runtime:    policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
-		Evaluation: &policy.EvaluationPolicy{Environment: assuranceEnv, PinnedSpecs: []policy.PinnedSpec{{SpecDigest: evalSpec, SuiteDigest: evalSuite}},
+		Evaluation: &policy.EvaluationPolicy{Executables: []policy.EvaluationExecutable{{Name: "sh", SHA256: "sha256:" + strings.Repeat("e", 64)}}, Environment: assuranceEnv, PinnedSpecs: []policy.PinnedSpec{{SpecDigest: evalSpec, SuiteDigest: evalSuite}},
 			RunnerKeys: []string{evalRunnerKey}, TTLSeconds: 300,
 			Limits: policy.EvaluationLimits{TimeoutSeconds: 60, MaxMemoryMB: 512, MaxPIDs: 128, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 60, MaxExecutions: 16}},
 	}

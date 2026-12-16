@@ -97,3 +97,21 @@ and requires a test to fail.
 The file store's `IsRevoked` / `IsQuarantined` filtered by the queried environment before matching, so a revocation or quarantine WITHOUT an environment
 (which applies everywhere, and which consume and the SQL store honour) was ignored by admission, status and issuance on the file store. Test:
 `internal/store/global_revocation_test.go`.
+
+## Pinned executables, peak process count (cycle 3, ADP-E07-R004, R005, R020)
+
+* `capabilities.executables` (at least one `{name, sha256}`) lists the binaries, interpreters included, an evaluation may start. skgate writes them from
+  `policy.evaluation.executables`; skrun resolves the command, hashes the file and refuses (before a use is spent) anything not pinned by base name and
+  sha256; skeval's adapter and verifier refuse a receipt whose `executable_path`/`executable_sha256` is not one of the pins. Only the binary skrun
+  starts is pinned: a script started by a pinned shell can call other binaries inside the sandbox (read-only system trees, no network, no secrets), which
+  is why the sandbox, not the pin, bounds what they can do.
+* `resource_usage.peak_pids` is the peak size of the sandboxed process tree as sampled from /proc every 2 ms (Linux; a lower bound, wrappers included).
+  The enforcement of the limit remains RLIMIT_NPROC; skeval refuses a receipt above `max_pids`.
+
+### Not done (honest gaps)
+
+* **Observed denials** (ADP-E07-R005): bubblewrap and the rlimits refuse silently (EACCES/EROFS/ENOSPC), skrun does not see which operation was denied.
+  Observing them needs a seccomp user-notification or audit supervisor; until then `denied_actions` in an evaluation receipt is empty by construction and
+  no verifier may read an empty list as "nothing was attempted".
+* **stub-only network** (ADP-E07-R004, R005): `network: stub-only` is refused at every layer. Offering it needs a stub endpoint inside the sandbox, a
+  recorded transcript and a verifier that replays it; none exists.

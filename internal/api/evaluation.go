@@ -76,14 +76,20 @@ type evalLimits struct {
 }
 
 type evalCapabilites struct {
-	Network         string     `json:"network"`
-	Secrets         []string   `json:"secrets"`
-	ProductionData  bool       `json:"production_data"`
-	HostCredentials bool       `json:"host_credentials"`
-	DockerSocket    bool       `json:"docker_socket"`
-	WorkspaceWrite  bool       `json:"workspace_write"`
-	Model           string     `json:"model"`
-	Limits          evalLimits `json:"limits"`
+	Network         string           `json:"network"`
+	Secrets         []string         `json:"secrets"`
+	ProductionData  bool             `json:"production_data"`
+	HostCredentials bool             `json:"host_credentials"`
+	DockerSocket    bool             `json:"docker_socket"`
+	WorkspaceWrite  bool             `json:"workspace_write"`
+	Model           string           `json:"model"`
+	Limits          evalLimits       `json:"limits"`
+	Executables     []evalExecutable `json:"executables"`
+}
+
+type evalExecutable struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
 }
 
 type evaluationRequest struct {
@@ -203,7 +209,7 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 			TaskID: in.TaskID, RunID: in.RunID, IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(ttl).Format(time.RFC3339),
 			Capabilities: evalCapabilites{Network: "none", Secrets: []string{}, WorkspaceWrite: in.WorkspaceWrite, Model: "scripted", Limits: evalLimits{
 				TimeoutSeconds: ev.Limits.TimeoutSeconds, MaxMemoryMB: ev.Limits.MaxMemoryMB, MaxPIDs: ev.Limits.MaxPIDs, MaxOutputBytes: ev.Limits.MaxOutputBytes,
-				MaxCPUSeconds: ev.Limits.MaxCPUSeconds, MaxExecutions: ev.Limits.MaxExecutions}},
+				MaxCPUSeconds: ev.Limits.MaxCPUSeconds, MaxExecutions: ev.Limits.MaxExecutions}, Executables: exePins(ev.Executables)},
 			IssuedBy: s.evalSigner.Issuer(), KeyID: s.evalSigner.KeyID(),
 		}
 		env, err := s.evalSigner.SignPayload(EvaluationAuthorizationPayloadType, p)
@@ -250,4 +256,12 @@ func requestFingerprint(in evaluationRequest, env string) string {
 	b, _ := json.Marshal([]any{env, in.RunID, in.TaskID, in.ArtifactDigest, in.PackageDigest, in.SpecDigest, in.SuiteDigest, in.RunnerKeyID, in.ArtifactAuthor, in.SpecAuthor, in.WorkspaceWrite})
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func exePins(in []policy.EvaluationExecutable) []evalExecutable {
+	out := make([]evalExecutable, 0, len(in))
+	for _, x := range in {
+		out = append(out, evalExecutable{Name: x.Name, SHA256: x.SHA256})
+	}
+	return out
 }

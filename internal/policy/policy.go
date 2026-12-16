@@ -52,6 +52,15 @@ type EvaluationPolicy struct {
 	AllowWorkspaceWrite bool `json:"allow_workspace_write,omitempty"`
 	// TTLSeconds is the validity of an issued authorization (default 600, at most 3600).
 	TTLSeconds int `json:"ttl_seconds,omitempty"`
+	// Executables are the binaries (commands AND interpreters) an evaluation may start, by base name and sha256 of the file. They are written into every
+	// authorization; skrun refuses to start any other file and skeval's verifier refuses a record whose receipt shows another one. At least one.
+	Executables []EvaluationExecutable `json:"executables"`
+}
+
+// EvaluationExecutable pins one binary of an evaluation.
+type EvaluationExecutable struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
 }
 
 // PinnedSpec is one reviewed evaluation specification.
@@ -288,6 +297,16 @@ func (p Policy) validateEvaluation() error {
 		if !sha256Pin.MatchString(k) {
 			return fmt.Errorf("evaluation.runner_keys: %q is not a key id sha256:<64 hex>", k)
 		}
+	}
+	if len(ev.Executables) == 0 || len(ev.Executables) > 32 {
+		return fmt.Errorf("evaluation.executables must pin between 1 and 32 binaries (name and sha256): an evaluation never starts an unpinned binary")
+	}
+	seenExe := map[string]bool{}
+	for i, x := range ev.Executables {
+		if x.Name == "" || x.Name != filepath.Base(x.Name) || x.Name == "." || x.Name == ".." || !sha256Pin.MatchString(x.SHA256) || seenExe[x.Name] {
+			return fmt.Errorf("evaluation.executables[%d]: a base name (no path) and sha256:<64 hex>, each name once", i)
+		}
+		seenExe[x.Name] = true
 	}
 	l := ev.Limits
 	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||

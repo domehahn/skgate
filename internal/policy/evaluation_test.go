@@ -14,7 +14,7 @@ func evalPolicy(t *testing.T) Policy {
 	_, v := testutil.KeyFor(t, "verifier", attestation.PurposeEvaluationVerifier)
 	p.Signatures.TrustedKeys = []attestation.TrustedKey{k, v}
 	p.Assurance.RequireEvaluation = true
-	p.Evaluation = &EvaluationPolicy{Environment: "assurance-eval", PinnedSpecs: []PinnedSpec{{SpecDigest: "sha256:" + strings.Repeat("a", 64), SuiteDigest: "sha256:" + strings.Repeat("b", 64)}},
+	p.Evaluation = &EvaluationPolicy{Executables: []EvaluationExecutable{{Name: "sh", SHA256: "sha256:" + strings.Repeat("e", 64)}}, Environment: "assurance-eval", PinnedSpecs: []PinnedSpec{{SpecDigest: "sha256:" + strings.Repeat("a", 64), SuiteDigest: "sha256:" + strings.Repeat("b", 64)}},
 		RunnerKeys: []string{"sha256:" + strings.Repeat("c", 64)}, Limits: EvaluationLimits{TimeoutSeconds: 60, MaxMemoryMB: 256, MaxPIDs: 64, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 60, MaxExecutions: 16}}
 	return p
 }
