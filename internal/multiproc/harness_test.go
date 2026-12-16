@@ -86,7 +86,12 @@ func setup(t *testing.T) {
 		}
 		pgPort = freePort(t)
 		pgName = fmt.Sprintf("skgate-mp-%d", os.Getpid())
-		if out, err := docker("run", "-d", "--name", pgName, "-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort), "-e", "POSTGRES_PASSWORD="+pgPass,
+		// a labelled named volume: the restart test needs the data to survive a container restart, so neither tmpfs nor --rm
+		if out, err := docker("volume", "create", "--label", "adp.test.project=adp", "--label", fmt.Sprintf("adp.test.run-id=skgate-%d", os.Getpid()), "--label", "adp.test.lifecycle=ephemeral", pgName); err != nil {
+			skip = "SKIPPED: could not create the test volume: " + out
+			return
+		}
+		if out, err := docker("run", "-d", "--name", pgName, "--label", "adp.test.project=adp", "--label", fmt.Sprintf("adp.test.run-id=skgate-%d", os.Getpid()), "--label", "adp.test.lifecycle=ephemeral", "-v", pgName+":/var/lib/postgresql/data", "-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort), "-e", "POSTGRES_PASSWORD="+pgPass,
 			"postgres:16", "-c", "max_connections=300"); err != nil {
 			skip = "SKIPPED: could not start postgres:16: " + out
 			return
@@ -110,7 +115,8 @@ func setup(t *testing.T) {
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if pgName != "" {
-		_, _ = docker("rm", "-f", pgName)
+		_, _ = docker("rm", "-f", "-v", pgName)
+		_, _ = docker("volume", "rm", pgName) // only the volume this run created
 	}
 	if binDir != "" {
 		_ = os.RemoveAll(binDir)
