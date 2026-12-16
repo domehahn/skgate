@@ -221,7 +221,9 @@ func (p Policy) Validate() error {
 	if !slices.Contains(validRisk, strings.ToLower(p.Risk.Maximum)) {
 		return fmt.Errorf("risk.maximum must be low, medium, high, or critical")
 	}
-	if p.Signatures.Required && len(p.Signatures.TrustedIdentities) == 0 && len(p.Signatures.TrustedKeys) == 0 {
+	// A registry-backed policy lists no key by design; its keys are checked (this rule included) when WithRegistryKeys installs them.
+	pendingRegistry := p.Signatures.TrustBundle && !p.registryApplied
+	if p.Signatures.Required && !pendingRegistry && len(p.Signatures.TrustedIdentities) == 0 && len(p.Signatures.TrustedKeys) == 0 {
 		return fmt.Errorf("trusted_identities or trusted_keys required when signatures.required=true")
 	}
 	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
