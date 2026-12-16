@@ -21,6 +21,13 @@ const verifiedEvaluationSchema = "skeval.verified-evaluation/v1"
 // NativeEvaluationBridge is the isolation bridge of skrun's native evaluation mode (`skrun exec --evaluation`), the only one that counts.
 const NativeEvaluationBridge = "skrun-evaluation-mode"
 
+// Harness adapters of a verified evaluation. Only the scripted harness (skeval's deterministic tool-call harness around the skill's real code in the
+// real sandbox) counts for production; "stand-in" is accepted only for the environments policy.assurance.stand_in_environments names.
+const (
+	ScriptedHarnessAdapter = "skeval-scripted"
+	StandInHarnessAdapter  = "stand-in"
+)
+
 // Outcomes of the derived `evaluation` check (the vocabulary of skil's evidence checks).
 const (
 	EvaluationExecuted = "executed" // every required case ran, coverage sufficient, passed
@@ -53,6 +60,7 @@ type VerifiedEvaluation struct {
 	PolicyDigest        string `json:"policy_digest"`
 	VerifierPolicy      string `json:"verifier_policy_digest"`
 	ModelMode           string `json:"model_mode"`
+	HarnessAdapter      string `json:"harness_adapter"`
 	Counts              struct {
 		Required int `json:"required"`
 		Executed int `json:"executed"`
@@ -79,6 +87,7 @@ type EvaluationResult struct {
 	SpecDigest      string
 	AuthorizationID string
 	Bridge          string
+	HarnessAdapter  string
 	Backend         string
 	SignerKeyID     string
 }
@@ -169,6 +178,7 @@ func DeriveEvaluation(v *attestation.Verifier, env attestation.DSSEEnvelope, p p
 		SpecDigest:      ev.SpecDigest,
 		AuthorizationID: ev.AuthorizationID,
 		Bridge:          ev.IsolationBridge,
+		HarnessAdapter:  ev.HarnessAdapter,
 		Backend:         ev.IsolationBackend,
 		SignerKeyID:     res.KeyID,
 	}, "", nil

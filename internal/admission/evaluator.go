@@ -222,6 +222,9 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 				deny(code, derr.Error())
 			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment):
 				deny("SKGATE-EVALUATION-REVOKED", "the verified evaluation or the key that signed it has been revoked")
+			case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter && !(res.HarnessAdapter == StandInHarnessAdapter && slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)):
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-STAND-IN", "the evaluation was driven by harness adapter \""+res.HarnessAdapter+"\", not the scripted harness: stand-in evaluations never count for this environment")
 			case derr == nil && res.Bridge != NativeEvaluationBridge:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-NON-NATIVE", "the evaluation did not run in skrun's native evaluation mode (bridge "+res.Bridge+"): only native evaluations count")

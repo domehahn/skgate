@@ -23,7 +23,7 @@ func verifiedEvaluation(pkg, tree string, now time.Time) map[string]any {
 		"authorization_id": "ea-1", "authorization_digest": "sha256:" + strings.Repeat("4", 64), "task_id": "t", "run_id": "r",
 		"runner_key_id": "sha256:" + strings.Repeat("5", 64), "runner_identity": "runner", "runner_version": "1", "runner_digest": "sha256:" + strings.Repeat("6", 64),
 		"harness_digest": "sha256:" + strings.Repeat("7", 64), "isolation_backend": "skrun", "isolation_bridge": "skrun-evaluation-mode",
-		"policy_digest": "sha256:" + strings.Repeat("8", 64), "verifier_policy_digest": "sha256:" + strings.Repeat("9", 64), "model_mode": "scripted",
+		"policy_digest": "sha256:" + strings.Repeat("8", 64), "verifier_policy_digest": "sha256:" + strings.Repeat("9", 64), "model_mode": "scripted", "harness_adapter": "skeval-scripted",
 		"counts":                map[string]any{"required": 6, "executed": 6, "passed": 6, "failed": 0, "skipped": 0, "errors": 0},
 		"coverage_sufficient":   true,
 		"executed_all_required": true,

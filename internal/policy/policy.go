@@ -94,6 +94,9 @@ type AssurancePolicy struct {
 	// taken from the request body instead of signed evidence. Decisions made this way are never signed for skrun, and the server refuses to
 	// start with this set when run with --production.
 	AllowUnsignedEvidence bool `json:"allow_unsigned_evidence,omitempty"`
+	// StandInEnvironments names the NON-production environments in which an evaluation labelled harness_adapter=stand-in is accepted. Production refuses a
+	// policy that lists any, and an environment named like production is refused here.
+	StandInEnvironments []string `json:"stand_in_environments,omitempty"`
 	// RequireTreeDigest refuses evidence whose signed payload carries no subject.tree_digest: the digest of the unpacked package that skrun binds
 	// (S-18). Without it a package can be admitted but never run by skrun.
 	RequireTreeDigest bool `json:"require_tree_digest,omitempty"`
@@ -232,6 +235,15 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("environments[%s]: %s* environments are evaluation-only and can never be admission environments", e, AssuranceEnvironmentPrefix)
 		}
 	}
+	for _, e := range p.Assurance.StandInEnvironments {
+		switch strings.ToLower(strings.TrimSpace(e)) {
+		case "production", "prod":
+			return fmt.Errorf("assurance.stand_in_environments: %q is a production environment, a stand-in evaluation never counts there", e)
+		}
+		if !slices.Contains(p.Environments, e) {
+			return fmt.Errorf("assurance.stand_in_environments: %q is not one of the environments this policy serves", e)
+		}
+	}
 	if err := p.validateEvaluation(); err != nil {
 		return err
 	}
@@ -326,6 +338,9 @@ func (p Policy) ValidateProduction() error {
 	}
 	if p.Assurance.AllowUnsignedEvidence {
 		return fmt.Errorf("assurance.allow_unsigned_evidence is test-only and refused in production")
+	}
+	if len(p.Assurance.StandInEnvironments) > 0 {
+		return fmt.Errorf("assurance.stand_in_environments is refused in production: a stand-in evaluation never counts for a production gate")
 	}
 	if !p.Signatures.TrustBundle {
 		return fmt.Errorf("production requires signatures.trust_bundle: trusted keys come from a root-signed, versioned, rollback-protected trust registry (docs/TRUST_REGISTRY.md), never from keys listed in the policy file (those are for non-production use only)")
