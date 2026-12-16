@@ -108,6 +108,13 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "SKGATE-DIGEST-REVOKED", "the artifact is revoked or quarantined")
 		return
 	}
+	if er, eerr := s.evidenceRevoked(d); eerr != nil {
+		writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation status of the evidence or its key")
+		return
+	} else if er {
+		writeErr(w, 403, "SKGATE-EVIDENCE-REVOKED", "the evidence this decision rests on, or the key that signed it, has been revoked")
+		return
+	}
 	for _, c := range cmds {
 		if !slices.Contains(d.RuntimePolicy.AllowedCommands, c) || !slices.Contains(s.evaluator.Policy.Runtime.AllowedCommands, c) {
 			writeErr(w, 403, "SKGATE-COMMAND-NOT-ADMITTED", fmt.Sprintf("command %q is not within the runtime policy the artifact was admitted under", c))
@@ -210,7 +217,26 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.evaluator.Now().UTC().Truncate(time.Second)
-	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{
+	// Only execution authorizations (issued from an admission decision) are consumable. The ledger also holds Evaluation Authorization records (no
+	// decision behind them); skgate never consumes or signs a consumption for those: single use is spent by the runner and skrun in their own ledgers.
+	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil && a.DecisionID == "" {
+		writeErr(w, 404, "SKGATE-AUTHORIZATION-UNKNOWN", "no such execution authorization")
+		return
+	}
+	// The identifiers of the evidence key and the evidence of the decision are handed to the store, which checks their revocation INSIDE the critical
+	// section of the consumption (see store.ConsumeInput.ExtraRevocationIDs): there is no window between this check and the use being spent.
+	var extra []string
+	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil {
+		d, found, derr := s.store.GetDecision(a.DecisionID)
+		if derr != nil {
+			writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", "cannot read the decision behind the authorization")
+			return
+		}
+		if found {
+			extra = evidenceRevocationIDs(d)
+		}
+	}
+	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{ExtraRevocationIDs: extra,
 		AuthorizationID: r.PathValue("id"), RunID: in.RunID, AttemptID: in.AttemptID, ArtifactDigest: in.ArtifactDigest, Environment: in.Environment,
 		ConsumedBy: principalFrom(r).Subject, Now: now,
 	})
@@ -266,6 +292,10 @@ func (s *Server) completeAuthorization(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AttemptID == "" || in.Result == "" || len(in.Result) > 64 || len(in.ReceiptDigest) > 128 {
 		writeErr(w, 400, "SKGATE-COMPLETE-INVALID", "attempt_id and result (and an optional receipt_digest) are required")
+		return
+	}
+	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil && a.DecisionID == "" {
+		writeErr(w, 404, "SKGATE-COMPLETE-REFUSED", "no such execution authorization")
 		return
 	}
 	if err := s.store.CompleteAuthorization(r.PathValue("id"), in.AttemptID, in.Result, in.ReceiptDigest, s.evaluator.Now()); err != nil {

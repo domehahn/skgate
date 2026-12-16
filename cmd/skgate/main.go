@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/domehahn/skgate/internal/trustbundle"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -171,7 +172,11 @@ func runEvaluate(args []string) error {
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN connection string for postgres engine")
 	keyFile := fs.String("decision-key-file", "", "hex Ed25519 private key; signs ALLOW decisions (Decision Contract v1)")
-	prod := fs.Bool("production", false, "refuse test-only policy switches and require --decision-key-file")
+	prod := fs.Bool("production", false, "refuse test-only policy switches and inline trust roots, require --decision-key-file and a trust registry")
+	bundleFile := fs.String("trust-bundle", "", "root-signed trust registry (required by --production)")
+	rootKeyFile := fs.String("trust-root-key-file", "", "pinned root public key(s), hex, one per line")
+	trustState := fs.String("trust-state", "", "persistent state of the installed registry")
+	trustGenesis := fs.Bool("trust-genesis", false, "install the FIRST registry (only valid when there is no trust state)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -180,6 +185,9 @@ func runEvaluate(args []string) error {
 	}
 	p, err := policy.Load(*pp)
 	if err != nil {
+		return err
+	}
+	if p, err = applyTrustBundle(p, *bundleFile, *rootKeyFile, *trustState, *trustGenesis, time.Now()); err != nil {
 		return err
 	}
 	b, err := os.ReadFile(*in)
@@ -716,6 +724,11 @@ func runServe(args []string) error {
 	audience := fs.String("oidc-audience", os.Getenv("SKGATE_OIDC_AUDIENCE"), "expected OIDC JWT audience (aud)")
 	prod := fs.Bool("production", false, "fail closed: refuse test-only policy switches, require a decision key")
 	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "hex Ed25519 private key that signs ALLOW decisions (Decision Contract v1); required with --production")
+	evalKeyFile := fs.String("evaluation-authorizer-key-file", os.Getenv("SKGATE_EVALUATION_AUTHORIZER_KEY_FILE"), "hex Ed25519 private key that signs Evaluation Authorizations (assurance mode, policy.evaluation); must differ from the decision key")
+	bundleFile := fs.String("trust-bundle", os.Getenv("SKGATE_TRUST_BUNDLE"), "root-signed trust registry (DSSE application/vnd.skgate.trust-registry.v1+json); required when the policy says signatures.trust_bundle")
+	rootKeyFile := fs.String("trust-root-key-file", os.Getenv("SKGATE_TRUST_ROOT_KEY_FILE"), "pinned root public key(s), hex, one per line (the only thing trusted out of band)")
+	trustState := fs.String("trust-state", os.Getenv("SKGATE_TRUST_STATE"), "persistent state of the installed registry (rollback and chain protection)")
+	trustGenesis := fs.Bool("trust-genesis", false, "install the FIRST registry (only valid when there is no trust state)")
 	ttl := fs.Duration("decision-ttl", 24*time.Hour, "validity of a decision (never longer than the signed evidence)")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "allow a NON-production server to listen beyond the loopback interface (unsafe)")
 	var ifl integrityFlags
@@ -740,6 +753,9 @@ func runServe(args []string) error {
 	}
 	p, err := policy.Load(*pp)
 	if err != nil {
+		return err
+	}
+	if p, err = applyTrustBundle(p, *bundleFile, *rootKeyFile, *trustState, *trustGenesis, time.Now()); err != nil {
 		return err
 	}
 	var signer *contract.Signer
@@ -773,6 +789,22 @@ func runServe(args []string) error {
 		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex())
 	}
 	srvAPI := api.New(ev, st, token, *prod, logger)
+	if p.Evaluation != nil {
+		if *evalKeyFile == "" {
+			return errors.New("policy.evaluation is configured: --evaluation-authorizer-key-file is required (a key distinct from the decision key)")
+		}
+		es, err := contract.LoadSigner(*evalKeyFile, "skgate-evaluation-authorizer")
+		if err != nil {
+			return err
+		}
+		if signer != nil && es.KeyID() == signer.KeyID() {
+			return errors.New("the evaluation-authorizer key must not be the decision key")
+		}
+		srvAPI.WithEvaluationSigner(es)
+		logger.Info("evaluation authorizer enabled", "key_id", es.KeyID(), "public_key_hex", es.PublicKeyHex())
+	} else if *evalKeyFile != "" {
+		return errors.New("--evaluation-authorizer-key-file without policy.evaluation")
+	}
 	authenticator, err := buildAuthenticator(token, *issuer, *audience, os.Getenv)
 	if err != nil {
 		return err
@@ -828,7 +860,7 @@ func buildAuthenticator(adminToken, issuer, audience string, getenv func(string)
 	for _, t := range []struct {
 		env  string
 		role auth.Role
-	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}} {
+	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}, {"SKGATE_EVALUATION_ISSUER_TOKEN", auth.RoleEvaluationIssuer}} {
 		v := getenv(t.env)
 		if v == "" {
 			continue
@@ -843,6 +875,44 @@ func buildAuthenticator(adminToken, issuer, audience string, getenv func(string)
 		authenticator.RegisterAPIToken(v, t.role)
 	}
 	return authenticator, nil
+}
+
+// applyTrustBundle installs the keys of a verified, current, rollback-checked trust registry into the policy. A policy that says trust_bundle refuses
+// to run without one; a policy that does not say so refuses a bundle (no mixing, no silent override).
+func applyTrustBundle(p policy.Policy, bundleFile, rootKeyFile, statePath string, genesis bool, now time.Time) (policy.Policy, error) {
+	if !p.Signatures.TrustBundle {
+		if bundleFile != "" || rootKeyFile != "" || genesis {
+			return p, errors.New("a trust bundle was given but the policy does not say signatures.trust_bundle: refusing to mix inline keys with a registry")
+		}
+		return p, nil
+	}
+	if bundleFile == "" || rootKeyFile == "" || statePath == "" {
+		return p, errors.New("policy.signatures.trust_bundle is set: --trust-bundle, --trust-root-key-file and --trust-state are required (there is no trust on first use)")
+	}
+	rb, err := os.ReadFile(rootKeyFile)
+	if err != nil {
+		return p, err
+	}
+	roots, err := trustbundle.ParseRootKeys(rb)
+	if err != nil {
+		return p, err
+	}
+	raw, err := os.ReadFile(bundleFile)
+	if err != nil {
+		return p, err
+	}
+	var env attestation.DSSEEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return p, fmt.Errorf("trust bundle: %w", err)
+	}
+	v, err := trustbundle.Verify(env, roots, now)
+	if err != nil {
+		return p, err
+	}
+	if err := trustbundle.Accept(v, statePath, genesis, now); err != nil {
+		return p, err
+	}
+	return p.WithRegistryKeys(v.Bundle.TrustedKeys, v.Bundle.ApproverKeys)
 }
 
 func envInt(key string) int64 {

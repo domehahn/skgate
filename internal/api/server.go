@@ -24,9 +24,11 @@ type Server struct {
 	store         store.Store
 	authenticator *auth.Authenticator
 	production    bool
-	logger        *slog.Logger
-	total         atomic.Uint64
-	denied        atomic.Uint64
+	// evalSigner signs Evaluation Authorizations with the evaluation-authorizer key (never the decision key); nil: the issuer answers 503.
+	evalSigner *contract.Signer
+	logger     *slog.Logger
+	total      atomic.Uint64
+	denied     atomic.Uint64
 }
 
 func New(e admission.Evaluator, st store.Store, token string, production bool, logger *slog.Logger) *Server {
@@ -41,6 +43,12 @@ func New(e admission.Evaluator, st store.Store, token string, production bool, l
 		production:    production,
 		logger:        logger,
 	}
+}
+
+// WithEvaluationSigner sets the evaluation-authorizer key. It must not be the decision key.
+func (s *Server) WithEvaluationSigner(sg *contract.Signer) *Server {
+	s.evalSigner = sg
+	return s
 }
 
 func (s *Server) WithAuthenticator(a *auth.Authenticator) *Server {
@@ -99,6 +107,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/execution-authorizations", s.requireRole(auth.RoleAuthorizer, http.HandlerFunc(s.issueAuthorization)))
 	mux.Handle("POST /api/v1/execution-authorizations/{id}/consume", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.consumeAuthorization)))
 	mux.Handle("POST /api/v1/execution-authorizations/{id}/complete", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.completeAuthorization)))
+
+	// Evaluation Issuer (assurance mode): single-use execution authorizations for an evaluation run, issued only to the evaluation-issuer role.
+	// Consume, complete and status are the routes above (runner role); they serve both kinds of authorization.
+	mux.Handle("POST /api/v1/evaluation-authorizations", s.requireRole(auth.RoleEvaluationIssuer, http.HandlerFunc(s.issueEvaluation)))
 
 	return securityHeaders(mux)
 }
@@ -216,6 +228,12 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation or quarantine status")
 				return
 			case revoked:
+				st.Status = "revoked"
+			case s.evidenceRevokedFlag(d, &err):
+				if err != nil {
+					writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation status of the evidence or its key")
+					return
+				}
 				st.Status = "revoked"
 			case quarantined:
 				st.Status = "quarantined"
@@ -398,4 +416,38 @@ func randomHex(n int) string {
 		panic("skgate: no randomness: " + err.Error()) // an unguessable id cannot be produced: refuse to continue
 	}
 	return hex.EncodeToString(b)
+}
+
+// evidenceRevoked reports whether the key that signed a decision's evidence, or the evidence itself, has been revoked since the decision was made.
+// That invalidates the decision: no new execution authorization, no consume, and `revoked` in every status answer, which skrun polls and aborts on.
+func (s *Server) evidenceRevoked(d admission.Decision) (bool, error) {
+	for _, id := range evidenceRevocationIDs(d) {
+		rv, err := s.store.IsRevoked(id, d.Environment)
+		if err != nil {
+			return false, err
+		}
+		if rv {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// evidenceRevokedFlag adapts evidenceRevoked to a switch case: an error is reported through *err and counts as "revoked" so the caller reaches the branch.
+func (s *Server) evidenceRevokedFlag(d admission.Decision, err *error) bool {
+	rv, e := s.evidenceRevoked(d)
+	*err = e
+	return rv || e != nil
+}
+
+// evidenceRevocationIDs are the ledger identifiers whose revocation invalidates a decision: the key that signed its evidence and the evidence itself.
+func evidenceRevocationIDs(d admission.Decision) []string {
+	var ids []string
+	if d.EvidenceKeyID != "" {
+		ids = append(ids, "key:"+d.EvidenceKeyID)
+	}
+	if d.EvidenceDigest != "" {
+		ids = append(ids, "evidence:"+d.EvidenceDigest)
+	}
+	return ids
 }

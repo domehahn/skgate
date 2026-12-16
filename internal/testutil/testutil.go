@@ -52,9 +52,44 @@ type Evidence struct {
 		TrustLevel string  `json:"trust_level"`
 	} `json:"risk"`
 	Complete       bool      `json:"complete"`
+	Checks         []Check   `json:"checks,omitempty"`
+	Findings       []Finding `json:"findings,omitempty"`
+	Pipeline       *Pipeline `json:"pipeline,omitempty"`
 	IssuedAt       time.Time `json:"issued_at"`
 	ExpiresAt      time.Time `json:"expires_at,omitempty"`
 	EvidenceDigest string    `json:"evidence_digest"`
+}
+
+// Check, Finding and Pipeline mirror the skil evidence-pipeline members skgate re-checks.
+type Check struct {
+	ID           string `json:"id"`
+	Required     bool   `json:"required"`
+	Outcome      string `json:"outcome"`
+	ResultDigest string `json:"result_digest,omitempty"`
+}
+type Finding struct {
+	RuleID     string `json:"rule_id"`
+	Severity   string `json:"severity"`
+	Suppressed bool   `json:"suppressed,omitempty"`
+}
+type Pipeline struct {
+	Profile       string `json:"profile"`
+	PolicyVersion string `json:"policy_version"`
+	SignerKeyID   string `json:"signer_key_id,omitempty"`
+}
+
+// WithPipeline adds the pipeline members of a complete skil evidence: every baseline check executed (the evaluation check with the given record digest).
+func WithPipeline(e Evidence, evalRecordDigest string) Evidence {
+	for _, id := range []string{"static-scan", "dependency-analysis", "vulnerability-lookup", "malware-signatures", "capability-analysis", "assurance-closure", "evaluation", "package-signature", "provenance"} {
+		c := Check{ID: id, Required: true, Outcome: "executed"}
+		if id == "evaluation" {
+			c.ResultDigest = evalRecordDigest
+		}
+		e.Checks = append(e.Checks, c)
+	}
+	e.Pipeline = &Pipeline{Profile: "skil.evidence-pipeline/v1", PolicyVersion: "skil.required-checks/v1"}
+	e.Complete = true
+	return e
 }
 
 // Clean returns passing, complete evidence for digest, issued at now and valid for 24h.

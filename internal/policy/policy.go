@@ -28,7 +28,62 @@ type Policy struct {
 	Provenance    ProvenancePolicy `json:"provenance"`
 	Risk          RiskPolicy       `json:"risk"`
 	Runtime       RuntimePolicy    `json:"runtime"`
+	// Evaluation switches this skgate into assurance mode for evaluation runs (docs/EVALUATION_ISSUER.md). Absent: the evaluation endpoints are off.
+	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
+
+	// registryApplied is set by WithRegistryKeys: the keys of this policy value came from a verified trust registry, not from the file.
+	registryApplied bool
 }
+
+// EvaluationPolicy configures the Evaluation Authorization issuer (assurance mode): skgate, as the assurance authority, signs the twin Evaluation
+// Authorizations skeval and skrun consume (skeval docs/EVALUATION_AUTHORIZATION.md). It issues NO execution authorization and no decision. Nothing here
+// can promote: the environment must be assurance-* and is never an admission environment.
+type EvaluationPolicy struct {
+	// Environment is the one assurance-* environment this issuer serves; it must not appear in policy.environments.
+	Environment string `json:"environment"`
+	// PinnedSpecs are the (spec digest, suite digest) pairs a run may be authorized for: the specification is reviewed and pinned here, an
+	// authorization for any other specification is refused. At least one.
+	PinnedSpecs []PinnedSpec `json:"pinned_specs"`
+	// RunnerKeys are the evaluation-runner key ids (sha256:<hex>) authorizations may be issued to. At least one.
+	RunnerKeys []string `json:"runner_keys"`
+	// Limits are the ceilings written into every authorization (the specification may ask for less, never more).
+	Limits EvaluationLimits `json:"limits"`
+	// AllowWorkspaceWrite lets a caller request a writable workspace. Default false.
+	AllowWorkspaceWrite bool `json:"allow_workspace_write,omitempty"`
+	// TTLSeconds is the validity of an issued authorization (default 600, at most 3600).
+	TTLSeconds int `json:"ttl_seconds,omitempty"`
+	// Executables are the binaries (commands AND interpreters) an evaluation may start, by base name and sha256 of the file. They are written into every
+	// authorization; skrun refuses to start any other file and skeval's verifier refuses a record whose receipt shows another one. At least one.
+	Executables []EvaluationExecutable `json:"executables"`
+}
+
+// EvaluationExecutable pins one binary of an evaluation.
+type EvaluationExecutable struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+}
+
+// PinnedSpec is one reviewed evaluation specification.
+type PinnedSpec struct {
+	SpecDigest  string `json:"spec_digest"`
+	SuiteDigest string `json:"suite_digest"`
+}
+
+// EvaluationLimits mirror skeval's evalauth.Limits.
+type EvaluationLimits struct {
+	TimeoutSeconds int   `json:"timeout_seconds"`
+	MaxMemoryMB    int   `json:"max_memory_mb"`
+	MaxPIDs        int   `json:"max_pids"`
+	MaxOutputBytes int64 `json:"max_output_bytes"`
+	MaxCPUSeconds  int   `json:"max_cpu_seconds"`
+	MaxExecutions  int   `json:"max_executions"`
+}
+
+// AssuranceEnvironmentPrefix is the mandatory name prefix of every evaluation environment.
+const AssuranceEnvironmentPrefix = "assurance-"
+
+// MaxEvaluationTTLSeconds is the longest validity of an evaluation authorization.
+const MaxEvaluationTTLSeconds = 3600
 
 type AssurancePolicy struct {
 	Provider        string `json:"provider"`
@@ -39,6 +94,9 @@ type AssurancePolicy struct {
 	// taken from the request body instead of signed evidence. Decisions made this way are never signed for skrun, and the server refuses to
 	// start with this set when run with --production.
 	AllowUnsignedEvidence bool `json:"allow_unsigned_evidence,omitempty"`
+	// StandInEnvironments names the NON-production environments in which an evaluation labelled harness_adapter=stand-in is accepted. Production refuses a
+	// policy that lists any, and an environment named like production is refused here.
+	StandInEnvironments []string `json:"stand_in_environments,omitempty"`
 	// RequireTreeDigest refuses evidence whose signed payload carries no subject.tree_digest: the digest of the unpacked package that skrun binds
 	// (S-18). Without it a package can be admitted but never run by skrun.
 	RequireTreeDigest bool `json:"require_tree_digest,omitempty"`
@@ -46,6 +104,10 @@ type AssurancePolicy struct {
 	// decision is REVIEW_REQUIRED unless a valid signed approval for the capability ReviewApprovalCapability is present (S-19). Completeness is
 	// unaffected: require_complete still applies. BLOCK/FAIL verdicts and an UNSAFE closure are never approvable.
 	ReviewRequiresApproval bool `json:"review_requires_approval,omitempty"`
+	// RequireEvaluation makes a signed Verified Evaluation (skeval, payload type application/vnd.skeval.verified-evaluation.v1+json, signed by a key
+	// with purpose evaluation-verifier) a precondition of ALLOW: the `evaluation` check is derived from it and must be "executed" (all required
+	// cases executed, coverage sufficient, passed). It never replaces require_complete, it adds to it, and it is the only way an evaluation counts.
+	RequireEvaluation bool `json:"require_evaluation,omitempty"`
 }
 
 // ReviewApprovalCapability is the capability name a signed approval must carry to accept a REVIEW verdict.
@@ -65,6 +127,26 @@ type SignaturePolicy struct {
 	TrustedKeys []attestation.TrustedKey `json:"trusted_keys,omitempty"`
 	// Threshold is the number of distinct trusted keys that must sign (default 1).
 	Threshold int `json:"threshold,omitempty"`
+	// TrustBundle says the trusted keys do NOT live in this file: they come from a root-signed, versioned, rollback-protected trust registry
+	// (docs/TRUST_REGISTRY.md, `skgate serve --trust-bundle`). The policy must then list no key itself, and serve refuses to start without the bundle.
+	TrustBundle bool `json:"trust_bundle,omitempty"`
+}
+
+// WithRegistryKeys returns the policy with the keys of a verified trust registry installed, validated like a policy that listed them itself.
+func (p Policy) WithRegistryKeys(trusted, approvers []attestation.TrustedKey) (Policy, error) {
+	if !p.Signatures.TrustBundle {
+		return Policy{}, fmt.Errorf("policy.signatures.trust_bundle is not set: refusing to mix inline keys with a trust registry")
+	}
+	q := p
+	q.Signatures.TrustedKeys = append([]attestation.TrustedKey(nil), trusted...)
+	q.Capabilities.ApproverKeys = append([]attestation.TrustedKey(nil), approvers...)
+	q.Signatures.TrustBundle = false
+	if err := q.Validate(); err != nil {
+		return Policy{}, fmt.Errorf("the trust registry does not fit the policy: %w", err)
+	}
+	q.Signatures.TrustBundle = true
+	q.registryApplied = true
+	return q, nil
 }
 
 type CapabilityPolicy struct {
@@ -148,6 +230,23 @@ func (p Policy) Validate() error {
 	if err := p.validateKeys(); err != nil {
 		return err
 	}
+	for _, e := range p.Environments {
+		if strings.HasPrefix(e, AssuranceEnvironmentPrefix) {
+			return fmt.Errorf("environments[%s]: %s* environments are evaluation-only and can never be admission environments", e, AssuranceEnvironmentPrefix)
+		}
+	}
+	for _, e := range p.Assurance.StandInEnvironments {
+		switch strings.ToLower(strings.TrimSpace(e)) {
+		case "production", "prod":
+			return fmt.Errorf("assurance.stand_in_environments: %q is a production environment, a stand-in evaluation never counts there", e)
+		}
+		if !slices.Contains(p.Environments, e) {
+			return fmt.Errorf("assurance.stand_in_environments: %q is not one of the environments this policy serves", e)
+		}
+	}
+	if err := p.validateEvaluation(); err != nil {
+		return err
+	}
 	if p.Runtime.TimeoutSeconds <= 0 {
 		return fmt.Errorf("runtime.timeout_seconds must be > 0")
 	}
@@ -175,6 +274,63 @@ func (p Policy) Validate() error {
 	return nil
 }
 
+func (p Policy) validateEvaluation() error {
+	if p.Assurance.RequireEvaluation && !(p.Signatures.TrustBundle && !p.registryApplied) {
+		n := 0
+		for _, k := range p.Signatures.TrustedKeys {
+			if k.Purpose == attestation.PurposeEvaluationVerifier {
+				n++
+			}
+		}
+		if n == 0 {
+			return fmt.Errorf("assurance.require_evaluation needs at least one signatures.trusted_keys entry with purpose %q", attestation.PurposeEvaluationVerifier)
+		}
+	}
+	ev := p.Evaluation
+	if ev == nil {
+		return nil
+	}
+	if !strings.HasPrefix(ev.Environment, AssuranceEnvironmentPrefix) || len(ev.Environment) == len(AssuranceEnvironmentPrefix) || len(ev.Environment) > 64 {
+		return fmt.Errorf("evaluation.environment must be an %s<name> environment", AssuranceEnvironmentPrefix)
+	}
+	// (policy.environments may not contain assurance-* names at all, checked in Validate, so this environment is never an admission environment.)
+	if len(ev.PinnedSpecs) == 0 {
+		return fmt.Errorf("evaluation.pinned_specs must pin at least one reviewed specification")
+	}
+	for i, ps := range ev.PinnedSpecs {
+		if !sha256Pin.MatchString(ps.SpecDigest) || !sha256Pin.MatchString(ps.SuiteDigest) {
+			return fmt.Errorf("evaluation.pinned_specs[%d]: spec_digest and suite_digest must be sha256:<64 hex>", i)
+		}
+	}
+	if len(ev.RunnerKeys) == 0 {
+		return fmt.Errorf("evaluation.runner_keys must list at least one evaluation-runner key id")
+	}
+	for _, k := range ev.RunnerKeys {
+		if !sha256Pin.MatchString(k) {
+			return fmt.Errorf("evaluation.runner_keys: %q is not a key id sha256:<64 hex>", k)
+		}
+	}
+	if len(ev.Executables) == 0 || len(ev.Executables) > 32 {
+		return fmt.Errorf("evaluation.executables must pin between 1 and 32 binaries (name and sha256): an evaluation never starts an unpinned binary")
+	}
+	seenExe := map[string]bool{}
+	for i, x := range ev.Executables {
+		if x.Name == "" || x.Name != filepath.Base(x.Name) || x.Name == "." || x.Name == ".." || !sha256Pin.MatchString(x.SHA256) || seenExe[x.Name] {
+			return fmt.Errorf("evaluation.executables[%d]: a base name (no path) and sha256:<64 hex>, each name once", i)
+		}
+		seenExe[x.Name] = true
+	}
+	l := ev.Limits
+	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||
+		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 || l.MaxExecutions < 1 || l.MaxExecutions > 256 {
+		return fmt.Errorf("evaluation.limits: every limit is required and must be inside timeout 1-600 s, memory 1-4096 MB, pids 1-512, output 1 B-16 MiB, cpu 1-600 s, executions 1-256")
+	}
+	if ev.TTLSeconds < 0 || ev.TTLSeconds > MaxEvaluationTTLSeconds {
+		return fmt.Errorf("evaluation.ttl_seconds must be between 1 and %d", MaxEvaluationTTLSeconds)
+	}
+	return nil
+}
+
 // ValidateProduction adds the checks that only hold in production: no test-only switches.
 func (p Policy) ValidateProduction() error {
 	if err := p.Validate(); err != nil {
@@ -182,6 +338,12 @@ func (p Policy) ValidateProduction() error {
 	}
 	if p.Assurance.AllowUnsignedEvidence {
 		return fmt.Errorf("assurance.allow_unsigned_evidence is test-only and refused in production")
+	}
+	if len(p.Assurance.StandInEnvironments) > 0 {
+		return fmt.Errorf("assurance.stand_in_environments is refused in production: a stand-in evaluation never counts for a production gate")
+	}
+	if !p.Signatures.TrustBundle {
+		return fmt.Errorf("production requires signatures.trust_bundle: trusted keys come from a root-signed, versioned, rollback-protected trust registry (docs/TRUST_REGISTRY.md), never from keys listed in the policy file (those are for non-production use only)")
 	}
 	return nil
 }
@@ -206,6 +368,12 @@ func (p Policy) ApproverSet() []attestation.TrustedKey {
 // validateKeys enforces the key authority model: every trusted key has exactly one known purpose, ids and key material are unique across all
 // key lists (one key, one purpose, one role), scopes only name environments the policy serves, and signed evidence needs an evidence-provider.
 func (p Policy) validateKeys() error {
+	if p.Signatures.TrustBundle && !p.registryApplied {
+		if len(p.Signatures.TrustedKeys) > 0 || len(p.Capabilities.ApproverKeys) > 0 {
+			return fmt.Errorf("signatures.trust_bundle is set: trusted_keys and approver_keys must come from the trust registry, not from the policy file")
+		}
+		return nil
+	}
 	if p.Signatures.Threshold < 0 || p.Signatures.Threshold > len(p.Signatures.TrustedKeys) && len(p.Signatures.TrustedKeys) > 0 {
 		return fmt.Errorf("signatures.threshold must be between 1 and the number of trusted_keys")
 	}
@@ -224,8 +392,8 @@ func (p Policy) validateKeys() error {
 			purpose = implicit
 		}
 		if purpose == "" {
-			return fmt.Errorf("%s[%s]: missing \"purpose\" (one of %s, %s, %s): a valid signature does not by itself entitle a key to judge evidence; see docs/MIGRATION.md",
-				where, k.ID, attestation.PurposeEvidenceProvider, attestation.PurposeBuilder, attestation.PurposeApprover)
+			return fmt.Errorf("%s[%s]: missing \"purpose\" (one of %s, %s, %s, %s): a valid signature does not by itself entitle a key to judge evidence; see docs/MIGRATION.md",
+				where, k.ID, attestation.PurposeEvidenceProvider, attestation.PurposeBuilder, attestation.PurposeApprover, attestation.PurposeEvaluationVerifier)
 		}
 		if !attestation.ValidPurpose(purpose) {
 			return fmt.Errorf("%s[%s]: unknown purpose %q", where, k.ID, purpose)
