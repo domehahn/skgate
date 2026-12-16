@@ -61,11 +61,11 @@ func startPostgres(t *testing.T) string {
 	}
 	port := freePort(t)
 	name := fmt.Sprintf("skgate-evalproc-%d", os.Getpid())
-	out, err := exec.Command("docker", "run", "--rm", "-d", "--name", name, "-p", fmt.Sprintf("127.0.0.1:%d:5432", port), "-e", "POSTGRES_PASSWORD=skgate-test-pw", "postgres:16").CombinedOutput()
+	out, err := exec.Command("docker", "run", "--rm", "-d", "--name", name, "--label", "adp.test.project=adp", "--label", fmt.Sprintf("adp.test.run-id=skgate-%d", os.Getpid()), "--label", "adp.test.lifecycle=ephemeral", "--tmpfs", "/var/lib/postgresql/data", "-p", fmt.Sprintf("127.0.0.1:%d:5432", port), "-e", "POSTGRES_PASSWORD=skgate-test-pw", "postgres:16").CombinedOutput()
 	if err != nil {
 		t.Skip("SKIPPED: could not start postgres:16: " + strings.TrimSpace(string(out)))
 	}
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
 	dsn := fmt.Sprintf("postgres://postgres:skgate-test-pw@127.0.0.1:%d/postgres?sslmode=disable", port)
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {

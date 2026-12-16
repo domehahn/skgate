@@ -92,7 +92,7 @@ func pgDSN(t *testing.T) string {
 		port := l.Addr().(*net.TCPAddr).Port
 		_ = l.Close()
 		name := fmt.Sprintf("skgate-pg-%d", os.Getpid())
-		out, err := exec.Command("docker", "run", "--rm", "-d", "--name", name, "-p", fmt.Sprintf("127.0.0.1:%d:5432", port),
+		out, err := exec.Command("docker", "run", "--rm", "-d", "--name", name, "--label", "adp.test.project=adp", "--label", fmt.Sprintf("adp.test.run-id=skgate-%d", os.Getpid()), "--label", "adp.test.lifecycle=ephemeral", "--tmpfs", "/var/lib/postgresql/data", "-p", fmt.Sprintf("127.0.0.1:%d:5432", port),
 			"-e", "POSTGRES_PASSWORD=skgate-test-pw", "postgres:16").CombinedOutput()
 		if err != nil {
 			pgSkip = "SKIPPED: could not start postgres:16: " + strings.TrimSpace(string(out))
@@ -125,7 +125,7 @@ var pgContainer string
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if pgContainer != "" {
-		_ = exec.Command("docker", "rm", "-f", pgContainer).Run()
+		_ = exec.Command("docker", "rm", "-f", "-v", pgContainer).Run()
 	}
 	os.Exit(code)
 }
