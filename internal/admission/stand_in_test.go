@@ -5,7 +5,7 @@ import "testing"
 // A stand-in evaluation (or an unlabelled / unknown adapter) never counts; only an explicitly allowed non-production environment accepts a stand-in.
 func TestStandInEvaluationsNeverCountForProduction(t *testing.T) {
 	e := newEvalFx(t)
-	for _, adapter := range []string{"stand-in", "", "adp-harness"} {
+	for _, adapter := range []string{"stand-in", "", "adp-harness-v2", "scripted"} {
 		d := e.evaluate(e.request(e.good(t, func(m map[string]any) { m["harness_adapter"] = adapter }), evalTree), "")
 		if d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-STAND-IN") || d.SignedDecision != nil {
 			t.Errorf("adapter %q: %s %v", adapter, d.Decision, d.Reasons)
@@ -21,7 +21,8 @@ func TestStandInEvaluationsNeverCountForProduction(t *testing.T) {
 	if err := dev.pol.ValidateProduction(); err == nil {
 		t.Fatal("production must refuse a policy that lists stand-in environments")
 	}
-	req := dev.request(dev.good(t, func(m map[string]any) { m["harness_adapter"] = "stand-in" }), evalTree)
+	standIn := func(m map[string]any) { scriptedEvaluation(m); m["harness_adapter"] = "stand-in" }
+	req := dev.request(dev.good(t, standIn), evalTree)
 	req.Environment = "staging"
 	if d := dev.evaluate(req, ""); d.Decision != Allow {
 		t.Errorf("a stand-in evaluation in the named staging environment: %s %v", d.Decision, d.Reasons)

@@ -18,14 +18,26 @@ const VerifiedEvaluationPayloadType = "application/vnd.skeval.verified-evaluatio
 
 const verifiedEvaluationSchema = "skeval.verified-evaluation/v1"
 
-// NativeEvaluationBridge is the isolation bridge of skrun's native evaluation mode (`skrun exec --evaluation`), the only one that counts.
+// NativeEvaluationBridge is the isolation bridge of skrun's native evaluation mode (`skrun exec --evaluation`), the only one that counts for a command
+// (skeval-scripted or stand-in) evaluation.
 const NativeEvaluationBridge = "skrun-evaluation-mode"
 
-// Harness adapters of a verified evaluation. Only the scripted harness (skeval's deterministic tool-call harness around the skill's real code in the
-// real sandbox) counts for production; "stand-in" is accepted only for the environments policy.assurance.stand_in_environments names.
+// ADPHarnessBridge is the isolation bridge of an adp-harness evaluation (skeval record.BridgeADPHarness): the agent cases are executed by the pinned
+// agent driver, not through skrun. It is the only bridge that counts for an adp-harness evaluation and it counts for nothing else.
+const ADPHarnessBridge = "adp-harness-driver"
+
+// Harness adapters of a verified evaluation (skeval record Model.Adapter, repeated as harness_adapter).
+//
+//   - adp-harness: the cases were executed by the ADP agent harness with a REAL model (model_mode "provider", runner-metered). It is the adapter a
+//     production evaluation rests on, and it is accepted only with model_mode "provider" and the bridge adp-harness-driver.
+//   - skeval-scripted: skeval's deterministic tool-call harness around the skill's real code in the real sandbox. No agent or model decides anything;
+//     a purely scripted evaluation is accepted only outside production (SKGATE-EVALUATION-SCRIPTED-ONLY in production).
+//   - stand-in: accepted only for the environments policy.assurance.stand_in_environments names (never production). Unknown adapters are treated alike.
 const (
 	ScriptedHarnessAdapter = "skeval-scripted"
+	ADPHarnessAdapter      = "adp-harness"
 	StandInHarnessAdapter  = "stand-in"
+	ProviderModelMode      = "provider"
 )
 
 // Outcomes of the derived `evaluation` check (the vocabulary of skil's evidence checks).
@@ -88,6 +100,7 @@ type EvaluationResult struct {
 	AuthorizationID string
 	Bridge          string
 	HarnessAdapter  string
+	ModelMode       string
 	Backend         string
 	SignerKeyID     string
 }
@@ -179,6 +192,7 @@ func DeriveEvaluation(v *attestation.Verifier, env attestation.DSSEEnvelope, p p
 		AuthorizationID: ev.AuthorizationID,
 		Bridge:          ev.IsolationBridge,
 		HarnessAdapter:  ev.HarnessAdapter,
+		ModelMode:       ev.ModelMode,
 		Backend:         ev.IsolationBackend,
 		SignerKeyID:     res.KeyID,
 	}, "", nil

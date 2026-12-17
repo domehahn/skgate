@@ -210,6 +210,8 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		case !a.Signed:
 			deny("SKGATE-EVALUATION-UNBOUND", "a verified evaluation counts only together with valid signed evidence that carries the tree digest")
 		default:
+			// Production (skgate serve --production, or an environment named production/prod) never admits on a purely scripted evaluation.
+			productionGate := e.Production || policy.IsProductionEnvironment(req.Environment)
 			res, code, derr := DeriveEvaluation(e.Verifier, *req.Evidence.VerifiedEvaluation, e.Policy, req.Subject.Digest, a.TreeDigest, a.SubjectName, req.Environment, req.Tenant, now)
 			// a mismatch between the evidence and the record is a denial of its own; the verdict the record derives is still reported next to it
 			if derr == nil && a.SemanticallyChecked && a.EvaluationCheck != res.Check {
@@ -222,10 +224,20 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 				deny(code, derr.Error())
 			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment):
 				deny("SKGATE-EVALUATION-REVOKED", "the verified evaluation or the key that signed it has been revoked")
-			case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter && !(res.HarnessAdapter == StandInHarnessAdapter && slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)):
+			case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter && res.HarnessAdapter != ADPHarnessAdapter &&
+				!(res.HarnessAdapter == StandInHarnessAdapter && slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)):
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
-				deny("SKGATE-EVALUATION-STAND-IN", "the evaluation was driven by harness adapter \""+res.HarnessAdapter+"\", not the scripted harness: stand-in evaluations never count for this environment")
-			case derr == nil && res.Bridge != NativeEvaluationBridge:
+				deny("SKGATE-EVALUATION-STAND-IN", "the evaluation was driven by harness adapter \""+res.HarnessAdapter+"\", neither the ADP agent harness nor the scripted harness: stand-in evaluations never count for this environment")
+			case derr == nil && res.HarnessAdapter == ADPHarnessAdapter && res.ModelMode != ProviderModelMode:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-PROVIDER-MODEL-REQUIRED", "an adp-harness evaluation counts only with a real provider model (model_mode \"provider\"), it says \""+res.ModelMode+"\"")
+			case derr == nil && res.HarnessAdapter == ScriptedHarnessAdapter && productionGate:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-SCRIPTED-ONLY", "the evaluation is purely scripted (harness adapter skeval-scripted): a production admission needs an evaluation by the ADP agent harness with a real model (adp-harness, model_mode provider)")
+			case derr == nil && res.HarnessAdapter == ADPHarnessAdapter && res.Bridge != ADPHarnessBridge:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-NON-NATIVE", "an adp-harness evaluation must name the bridge "+ADPHarnessBridge+", it names "+res.Bridge)
+			case derr == nil && res.HarnessAdapter != ADPHarnessAdapter && res.Bridge != NativeEvaluationBridge:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-NON-NATIVE", "the evaluation did not run in skrun's native evaluation mode (bridge "+res.Bridge+"): only native evaluations count")
 			case res.Check == EvaluationSkipped:
