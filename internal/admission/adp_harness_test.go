@@ -72,7 +72,7 @@ func TestADPHarnessWithoutProviderModelIsRefused(t *testing.T) {
 	e := newEvalFx(t)
 	e.pol.Environments = append(e.pol.Environments, "staging")
 	for _, mode := range []string{"scripted", "", "stub"} {
-		ve := e.good(t, func(m map[string]any) { m["model_mode"] = mode })
+		ve := e.good(t, func(m map[string]any) { m["model_mode"] = mode; delete(m, "model_binding") })
 		for _, env := range []string{"production", "staging"} {
 			req := e.request(ve, evalTree)
 			req.Environment = env

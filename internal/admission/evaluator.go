@@ -219,6 +219,13 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			} else if derr == nil && a.SemanticallyChecked && res.Check == EvaluationExecuted && a.EvaluationResultDigest != res.RecordDigest {
 				deny("SKGATE-EVALUATION-CHECK-MISMATCH", "the evaluation check of the evidence is not about this verified evaluation (record digest differs)")
 			}
+			// Production rule for the ADP agent harness: model_mode "provider" alone proves only that SOME endpoint answered (a mocked model API
+			// would too). It counts only with a pinned driver, model calls attested by authorized keys for an authorized provider configuration, and
+			// an allowed runner key. Outside production nothing of this applies.
+			var adpDenials []Reason
+			if derr == nil && productionGate && res.HarnessAdapter == ADPHarnessAdapter && res.ModelMode == ProviderModelMode && res.Bridge == ADPHarnessBridge {
+				adpDenials = adpHarnessProductionDenials(e.Policy.Evaluation, res)
+			}
 			switch {
 			case derr != nil:
 				deny(code, derr.Error())
@@ -240,6 +247,11 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			case derr == nil && res.HarnessAdapter != ADPHarnessAdapter && res.Bridge != NativeEvaluationBridge:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-NON-NATIVE", "the evaluation did not run in skrun's native evaluation mode (bridge "+res.Bridge+"): only native evaluations count")
+			case len(adpDenials) > 0:
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				for _, r := range adpDenials {
+					deny(r.Code, r.Message)
+				}
 			case res.Check == EvaluationSkipped:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-INCOMPLETE", "the verified evaluation did not execute every required case with sufficient coverage")
@@ -471,4 +483,57 @@ func evaluationRevoked(e Evaluator, res EvaluationResult, env string) bool {
 		}
 	}
 	return false
+}
+
+// adpHarnessProductionDenials applies the model-call attestation rules (agentic-delivery-platform docs/architecture/model-call-attestation.md,
+// section 4) to an adp-harness provider-model evaluation at a production gate. Every violated rule is reported; a policy without the relevant block
+// authorizes nothing (fail closed). It never relaxes another rule: it is only called for an evaluation that passed every earlier check.
+func adpHarnessProductionDenials(ev *policy.EvaluationPolicy, res EvaluationResult) []Reason {
+	var out []Reason
+	var drivers, runners []string
+	var att *policy.ModelAttestationPolicy
+	if ev != nil {
+		runners = ev.RunnerKeys
+		if ev.ADPHarness != nil {
+			drivers = ev.ADPHarness.DriverDigests
+		}
+		if ev.ProviderModel != nil {
+			att = ev.ProviderModel.Attestation
+		}
+	}
+	if res.DriverDigest == "" || !slices.Contains(drivers, res.DriverDigest) {
+		out = append(out, Reason{"SKGATE-EVALUATION-DRIVER-NOT-PINNED", "the adp-harness driver digest \"" + res.DriverDigest + "\" is not pinned in policy evaluation.adp_harness.driver_digests"})
+	}
+	b := res.ModelBinding
+	switch {
+	case b == nil:
+		out = append(out, Reason{"SKGATE-EVALUATION-MODEL-UNATTESTED", "the evaluation carries no model_binding: model_mode provider without attested model calls (e.g. a mocked model API) never counts for production"})
+	case b.Calls <= 0 || len(b.AttestationKeyIDs) == 0:
+		// The Verified Evaluation carries no model request count of its own; skeval's verifier already requires len(calls) == Model.Requests.
+		out = append(out, Reason{"SKGATE-EVALUATION-MODEL-UNATTESTED", fmt.Sprintf("the model_binding attests %d model calls with %d attestation keys: a production evaluation needs attested model calls", b.Calls, len(b.AttestationKeyIDs))})
+	default:
+		var why []string
+		if att == nil {
+			why = append(why, "the policy authorizes no model-call attestation (evaluation.provider_model.attestation is absent)")
+		} else {
+			for _, id := range b.AttestationKeyIDs {
+				if !slices.Contains(att.KeyIDs, id) {
+					why = append(why, "attestation key "+id+" is not in evaluation.provider_model.attestation.key_ids")
+				}
+			}
+			if !slices.ContainsFunc(att.Providers, func(p policy.AttestedProvider) bool {
+				return p.Authorizes(b.Provider, b.Host, b.Project, b.ModelRef, b.RegistryDigest)
+			}) {
+				why = append(why, fmt.Sprintf("provider %q host %q project %q model_ref %q registry_digest %q matches no evaluation.provider_model.attestation.providers entry",
+					b.Provider, b.Host, b.Project, b.ModelRef, b.RegistryDigest))
+			}
+		}
+		if len(why) > 0 {
+			out = append(out, Reason{"SKGATE-EVALUATION-PROVIDER-NOT-AUTHORIZED", strings.Join(why, "; ")})
+		}
+	}
+	if res.RunnerKeyID == "" || !slices.Contains(runners, res.RunnerKeyID) {
+		out = append(out, Reason{"SKGATE-EVALUATION-RUNNER-NOT-ALLOWED", "the evaluation runner key \"" + res.RunnerKeyID + "\" is not in policy evaluation.runner_keys"})
+	}
+	return out
 }

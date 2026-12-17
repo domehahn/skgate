@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/testutil"
 )
 
@@ -33,12 +34,47 @@ func verifiedEvaluation(pkg, tree string, now time.Time) map[string]any {
 		"observations_digest":   "sha256:" + strings.Repeat("a", 64), "results_digest": "sha256:" + strings.Repeat("b", 64),
 		"verified_at": now.UTC().Format(time.RFC3339), "expires_at": now.Add(2 * time.Hour).UTC().Format(time.RFC3339),
 		"verifier_key_id": "",
+		"driver_digest":   evalDriver,
+		"model_binding": map[string]any{
+			"kind": "adp-model-call", "provider": "scaleway", "host": "api.scaleway.ai", "project": evalProject, "model_ref": "scaleway/mistral-small",
+			"model": "mistral-small-3.2-24b-instruct-2506", "registry_digest": evalRegistry, "calls": 6, "attestation_key_ids": []any{evalAttestKey},
+			"attestations_digest": "sha256:" + strings.Repeat("c", 64),
+		},
+	}
+}
+
+// The provider configuration of the default (productive) evaluation, authorized by the fixture policy (evalAttestationPolicy). These are ids and
+// digests only: no key material, and nothing here is a trusted signing key.
+var (
+	evalDriver    = "sha256:" + strings.Repeat("d", 64)
+	evalRegistry  = strings.Repeat("e", 64)
+	evalProject   = "11111111-2222-4333-8444-555555555555"
+	evalAttestKey = "sha256:" + strings.Repeat("f", 64)
+	evalRunnerKey = "sha256:" + strings.Repeat("5", 64)
+)
+
+// evalPolicyBlock is the evaluation block of the fixture policy: the issuer part as any assurance policy has it, plus what a production
+// adp-harness evaluation is checked against (runner key, pinned driver, model-call attestation keys and provider configuration).
+func evalPolicyBlock() *policy.EvaluationPolicy {
+	return &policy.EvaluationPolicy{
+		Environment: "assurance-eval",
+		PinnedSpecs: []policy.PinnedSpec{{SpecDigest: "sha256:" + strings.Repeat("2", 64), SuiteDigest: "sha256:" + strings.Repeat("3", 64)}},
+		RunnerKeys:  []string{evalRunnerKey},
+		Limits:      policy.EvaluationLimits{TimeoutSeconds: 60, MaxMemoryMB: 256, MaxPIDs: 64, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 60, MaxExecutions: 16},
+		Executables: []policy.EvaluationExecutable{{Name: "sh", SHA256: "sha256:" + strings.Repeat("0", 64)}},
+		ProviderModel: &policy.ProviderModelPolicy{Enabled: true, MaxRequests: 40, MaxInputTokens: 200000, MaxOutputTokens: 30000,
+			Attestation: &policy.ModelAttestationPolicy{KeyIDs: []string{evalAttestKey}, Providers: []policy.AttestedProvider{{
+				Provider: "scaleway", Host: "api.scaleway.ai", Project: evalProject, ModelRefs: []string{"scaleway/mistral-small"}, RegistryDigests: []string{evalRegistry},
+			}}}},
+		ADPHarness: &policy.ADPHarnessPolicy{DriverDigests: []string{evalDriver}},
 	}
 }
 
 // scriptedEvaluation turns a verified evaluation into a purely scripted one: skeval's scripted harness in skrun's native evaluation mode.
 func scriptedEvaluation(m map[string]any) {
 	m["harness_adapter"], m["model_mode"], m["isolation_bridge"], m["isolation_backend"] = "skeval-scripted", "scripted", "skrun-evaluation-mode", "skrun"
+	delete(m, "model_binding") // skeval binds model calls only in model_mode provider
+	m["driver_digest"] = ""
 }
 
 func signVE(t *testing.T, priv ed25519.PrivateKey, keyName string, ve map[string]any, mutate func(map[string]any)) *attestation.DSSEEnvelope {
@@ -67,6 +103,7 @@ func newEvalFx(t *testing.T) evalFx {
 	vPriv, vKey := testutil.KeyFor(t, "evaluation-verifier-key", attestation.PurposeEvaluationVerifier)
 	fx.pol.Signatures.TrustedKeys = append(fx.pol.Signatures.TrustedKeys, vKey)
 	fx.pol.Assurance.RequireEvaluation = true
+	fx.pol.Evaluation = evalPolicyBlock()
 	if err := fx.pol.Validate(); err != nil {
 		t.Fatal(err)
 	}
