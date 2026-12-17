@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
@@ -89,7 +90,57 @@ type VerifiedEvaluation struct {
 	VerifiedAt          string `json:"verified_at"`
 	ExpiresAt           string `json:"expires_at"`
 	VerifierKeyID       string `json:"verifier_key_id"`
+	// DriverDigest is the record's pinned agent driver digest (sha256:<hex>), "" when none (skeval model-call attestation contract, section 3).
+	DriverDigest string `json:"driver_digest"`
+	// ModelBinding binds a provider-model evaluation to the provider configuration whose service attested every model call. Absent when the record
+	// has no binding (scripted, stand-in, or a provider-mode record without attested calls, e.g. a mocked model API).
+	ModelBinding *ModelBinding `json:"model_binding,omitempty"`
 }
+
+// ModelCallKind is the only model_binding kind: every model call was attested by the ADP provider service (payload kind "adp-model-call").
+const ModelCallKind = "adp-model-call"
+
+// ModelBinding is the summary of the attested model calls that skeval's verifier checked (every attestation verified against its trust roots of
+// purpose model-provider-attestation, payload fields equal to these, nonces derived from the authorization, call count and token sums equal to
+// the record's model usage). skgate decides whether the provider configuration and the attestation keys are the ones the policy authorizes.
+type ModelBinding struct {
+	Kind              string   `json:"kind"`
+	Provider          string   `json:"provider"`
+	Host              string   `json:"host"`
+	Project           string   `json:"project"`
+	ModelRef          string   `json:"model_ref"`
+	Model             string   `json:"model"`
+	RegistryDigest    string   `json:"registry_digest"`
+	Calls             int      `json:"calls"`
+	AttestationKeyIDs []string `json:"attestation_key_ids"`
+	// AttestationsDigest is sha256 over the canonical JSON array of the attestation envelopes in seq order.
+	AttestationsDigest string `json:"attestations_digest"`
+}
+
+// validate refuses a binding that skeval's verifier cannot have produced. Whether the binding is AUTHORIZED is the evaluator's decision, not this.
+func (b *ModelBinding) validate() error {
+	switch {
+	case b.Kind != ModelCallKind:
+		return fmt.Errorf("model_binding.kind must be %q, it is %q", ModelCallKind, b.Kind)
+	case b.Calls < 0:
+		return errors.New("model_binding.calls must not be negative")
+	case !hex64.MatchString(b.RegistryDigest):
+		return errors.New("model_binding.registry_digest must be 64 lowercase hex")
+	case digest.ValidateSHA256(b.AttestationsDigest) != nil:
+		return errors.New("model_binding.attestations_digest must be sha256:<64 hex>")
+	}
+	for i, id := range b.AttestationKeyIDs {
+		if digest.ValidateSHA256(id) != nil {
+			return fmt.Errorf("model_binding.attestation_key_ids[%d] is not a key id sha256:<64 hex>", i)
+		}
+		if i > 0 && b.AttestationKeyIDs[i-1] >= id {
+			return errors.New("model_binding.attestation_key_ids must be sorted and unique")
+		}
+	}
+	return nil
+}
+
+var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // EvaluationResult is what skgate derives from a verified evaluation.
 type EvaluationResult struct {
@@ -103,6 +154,11 @@ type EvaluationResult struct {
 	ModelMode       string
 	Backend         string
 	SignerKeyID     string
+	// RunnerKeyID, DriverDigest and ModelBinding are what the production rule for adp-harness provider-model evaluations compares with the policy
+	// (evaluation.runner_keys, evaluation.adp_harness.driver_digests, evaluation.provider_model.attestation).
+	RunnerKeyID  string
+	DriverDigest string
+	ModelBinding *ModelBinding
 }
 
 // EvaluationCheck is the one place that maps a (signed, verified) Verified Evaluation to the check outcome. `executed` requires all three of
@@ -185,6 +241,17 @@ func DeriveEvaluation(v *attestation.Verifier, env attestation.DSSEEnvelope, p p
 	if ev.RecordDigest == "" || ev.SpecDigest == "" || ev.AuthorizationID == "" {
 		return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("record_digest, spec_digest and authorization_id are required")
 	}
+	if ev.DriverDigest != "" && digest.ValidateSHA256(ev.DriverDigest) != nil {
+		return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("driver_digest must be sha256:<64 hex> or empty")
+	}
+	if ev.ModelBinding != nil {
+		if ev.ModelMode != ProviderModelMode {
+			return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("model_binding is present although model_mode is not provider")
+		}
+		if err := ev.ModelBinding.validate(); err != nil {
+			return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", err
+		}
+	}
 	return EvaluationResult{
 		Check:           EvaluationCheck(ev.ExecutedAllRequired, ev.CoverageSufficient, ev.Passed),
 		RecordDigest:    ev.RecordDigest,
@@ -195,5 +262,8 @@ func DeriveEvaluation(v *attestation.Verifier, env attestation.DSSEEnvelope, p p
 		ModelMode:       ev.ModelMode,
 		Backend:         ev.IsolationBackend,
 		SignerKeyID:     res.KeyID,
+		RunnerKeyID:     ev.RunnerKeyID,
+		DriverDigest:    ev.DriverDigest,
+		ModelBinding:    ev.ModelBinding,
 	}, "", nil
 }

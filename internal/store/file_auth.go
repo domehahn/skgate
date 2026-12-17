@@ -197,7 +197,7 @@ func (fs *FileStore) ConsumeAuthorization(in ConsumeInput) (ConsumeResult, error
 	if len(mine) >= a.MaxUses {
 		return ConsumeResult{}, ErrAuthorizationExhausted
 	}
-	c := Consumption{AuthorizationID: a.ID, AttemptID: in.AttemptID, RunID: in.RunID, UseNumber: len(mine) + 1, ConsumedAt: in.Now.UTC(), ConsumedBy: in.ConsumedBy}
+	c := Consumption{AuthorizationID: a.ID, AttemptID: in.AttemptID, RunID: in.RunID, UseNumber: len(mine) + 1, ConsumedAt: in.Now.UTC().Truncate(time.Microsecond), ConsumedBy: in.ConsumedBy}
 	if err := fs.appendDurable(fs.consumes, c); err != nil {
 		return ConsumeResult{}, fmt.Errorf("record consumption: %w", err)
 	}

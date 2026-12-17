@@ -22,9 +22,20 @@ key; skgate refuses to start when they are equal):
   "runner_keys": ["sha256:<evaluation-runner key id>"],
   "limits": {"timeout_seconds": 60, "max_memory_mb": 512, "max_pids": 128, "max_output_bytes": 1048576, "max_cpu_seconds": 60, "max_executions": 16},
   "allow_workspace_write": false, "ttl_seconds": 600,
-  "provider_model": {"enabled": true, "max_requests": 40, "max_input_tokens": 200000, "max_output_tokens": 30000}
+  "provider_model": {"enabled": true, "max_requests": 40, "max_input_tokens": 200000, "max_output_tokens": 30000,
+    "attestation": {"key_ids": ["sha256:<model-call attestation key id>"],
+                    "providers": [{"provider": "scaleway", "host": "api.scaleway.ai", "project": "<uuid or empty>",
+                                   "model_refs": ["<registry model ref>"], "registry_digests": ["<64 hex>"]}]}},
+  "adp_harness": {"driver_digests": ["sha256:<pinned agent driver digest>"]}
 }
 ```
+
+`provider_model.attestation` and `adp_harness` are admission policy for production adp-harness evaluations (section 2, "Model-call
+attestation"); they do not change issuance. Validation: `key_ids` at least one, each `sha256:<64 hex>`, unique, and never also an
+`evaluation.runner_keys` entry or the id of a `signatures.trusted_keys` / `capabilities.approver_keys` key (one key, one purpose); `providers` at
+least one; `provider` non-empty; `host` a lowercase DNS host name (no scheme, port or path); `project` a lowercase UUID or empty; `model_refs` at
+least one non-empty entry; `registry_digests` at least one, each 64 lowercase hex (no prefix). `adp_harness.driver_digests` at least one,
+each `sha256:<64 hex>`, unique. `attestation` may be present with `enabled: false`.
 
 `provider_model` is optional. Absent or `"enabled": false`, only `model: scripted` is issued. With `"enabled": true` every budget value
 (`max_requests`, `max_input_tokens`, `max_output_tokens`) must be > 0 (policy validation refuses the policy otherwise; negative values are refused
@@ -88,6 +99,11 @@ refused) and then checked:
 | `harness_adapter` is `stand-in` outside `assurance.stand_in_environments`, empty or unknown | `SKGATE-EVALUATION-STAND-IN` |
 | `harness_adapter` is `adp-harness` but `model_mode` is not `provider` | `SKGATE-EVALUATION-PROVIDER-MODEL-REQUIRED` |
 | `harness_adapter` is `skeval-scripted` (purely scripted) and the admission is a production one (see below) | `SKGATE-EVALUATION-SCRIPTED-ONLY` |
+| production only, `adp-harness` with `model_mode: provider`: `driver_digest` not in `evaluation.adp_harness.driver_digests` | `SKGATE-EVALUATION-DRIVER-NOT-PINNED` |
+| production only, same: no `model_binding`, `calls` 0, or no `attestation_key_ids` | `SKGATE-EVALUATION-MODEL-UNATTESTED` |
+| production only, same: an `attestation_key_ids` entry not in `evaluation.provider_model.attestation.key_ids`, or provider/host/project/model_ref/registry_digest not matching ONE `providers` entry | `SKGATE-EVALUATION-PROVIDER-NOT-AUTHORIZED` |
+| production only, same: `runner_key_id` not in `evaluation.runner_keys` | `SKGATE-EVALUATION-RUNNER-NOT-ALLOWED` |
+| `driver_digest` not `sha256:<64 hex>` or empty; `model_binding` present without `model_mode: provider`, `kind` not `adp-model-call`, `calls` < 0, `registry_digest` not 64 hex, `attestations_digest` not `sha256:<64 hex>`, `attestation_key_ids` malformed, unsorted or duplicated, unknown members | `-PAYLOAD-INVALID` |
 | `isolation_bridge` is not the adapter's bridge: `adp-harness-driver` for `adp-harness`, `skrun-evaluation-mode` for every other adapter (the removed interim bridge, a fake sandbox, nothing, or the other adapter's bridge) | `SKGATE-EVALUATION-NON-NATIVE` |
 
 **Production rule.** A production admission must not rest on a stand-in or on a purely scripted evaluation. An admission is a production one when
@@ -96,10 +112,25 @@ skgate runs with `--production` (every environment it serves) or the environment
 production a `skeval-scripted` evaluation (over `skrun-evaluation-mode`) still counts, so staging/test environments keep working with scripted suites.
 `require_complete` and `require_evaluation` are unchanged and still apply in full to an adp-harness evaluation.
 
-**Agent driver pin: not implemented in skgate.** skeval's verifier can pin agent driver digests (`allowed_agent_driver_digests` in the verifier
-policy), but the signed Verified Evaluation does not carry the driver name or digest (only `harness_digest`, the runner's harness), so skgate has
-nothing signed to compare an `assurance.allowed_agent_driver_digests` list with. Pin drivers in the skeval verifier policy; the verifier policy digest
-is in the Verified Evaluation (`verifier_policy_digest`).
+**Model-call attestation (production).** `model_mode: provider` alone says only that the skeval runner called *some* HTTPS endpoint; a mocked model
+API behind `--provider-url` produces the same record. The Verified Evaluation therefore carries `driver_digest` (the record's pinned agent driver,
+`""` when none) and `model_binding` (`kind` `adp-model-call`, `provider`, `host`, `project`, `model_ref`, `model`, `registry_digest`, `calls`,
+`attestation_key_ids` sorted and unique, `attestations_digest`), present only when every model call was attested by the ADP provider service and
+skeval's verifier checked each attestation against its trust roots of purpose `model-provider-attestation` (contract:
+agentic-delivery-platform `docs/architecture/model-call-attestation.md`). At a production gate an `adp-harness` evaluation with
+`model_mode: provider` (over `adp-harness-driver`) counts only if, in addition to every rule above:
+
+* `driver_digest` is in `evaluation.adp_harness.driver_digests`, else `SKGATE-EVALUATION-DRIVER-NOT-PINNED`;
+* `model_binding` is present with `calls` > 0 and at least one attestation key, else `SKGATE-EVALUATION-MODEL-UNATTESTED` (a mocked model API ends here);
+* every `attestation_key_ids` entry is in `evaluation.provider_model.attestation.key_ids`, and provider, host, project, model_ref and registry_digest
+  match one `providers` entry (exact, case-sensitive; fields from different entries do not combine), else `SKGATE-EVALUATION-PROVIDER-NOT-AUTHORIZED`;
+* `runner_key_id` is in `evaluation.runner_keys`, else `SKGATE-EVALUATION-RUNNER-NOT-ALLOWED`.
+
+These are checked after the adapter, model-mode and bridge rules and before the outcome (`-INCOMPLETE`, `-FAILED`); every violated one of the four is
+reported. A policy without the corresponding block (`evaluation`, `adp_harness`, `provider_model.attestation`) authorizes nothing, so production fails
+closed. The call count is not compared with the model request count in skgate: the Verified Evaluation carries none; skeval's verifier already
+requires `len(calls) == Model.Requests`. skgate sees attestation key ids only; the attestation signatures are verified by skeval's verifier. Outside
+production none of the four rules applies (unchanged).
 
 The `evaluation` check is then derived exactly as in skeval `EVALUATION_RECORD.md` section 6, and recorded in the decision (`evaluation_check`,
 `evaluation_record_digest`):
@@ -115,7 +146,8 @@ A verified evaluation that IS presented is verified and applied even when `requi
 
 `internal/admission/evaluation_test.go` (derivation, every refusal, key purposes, tampering, payload types), `internal/api/evaluation_issuer_test.go`
 (the twin pair as skeval verifies it, roles, pinning, runner keys, separation of duties, revocation, idempotency, no decision minted, not consumable as an execution authorization),
-`internal/policy/evaluation_test.go`, `internal/admission/adp_harness_test.go` (production rule: adp-harness with a provider model admitted, scripted-only refused in production and on a `--production` server, scripted accepted outside production, adp-harness without a provider model refused), `internal/api/evaluation_provider_model_test.go` (provider authorization only with policy enablement, the budget in both twins, scripted issuance unchanged), and `cmd/skgate/evaluation_processes_test.go`: two real `skgate serve --production` processes on one real
+`internal/policy/evaluation_test.go`, `internal/admission/model_attestation_test.go` (the four model-call attestation codes, a mocked provider model refused in production, the positive
+attested case, non-production unchanged, malformed bindings), `internal/policy/model_attestation_policy_test.go`, `internal/admission/adp_harness_test.go` (production rule: adp-harness with a provider model admitted, scripted-only refused in production and on a `--production` server, scripted accepted outside production, adp-harness without a provider model refused), `internal/api/evaluation_provider_model_test.go` (provider authorization only with policy enablement, the budget in both twins, scripted issuance unchanged), and `cmd/skgate/evaluation_processes_test.go`: two real `skgate serve --production` processes on one real
 PostgreSQL (docker, `postgres:16`): 12 concurrent issuances of one run over both processes yield one authorization, both return the same stored pair, neither will
 consume it, no row in `authorization_consumptions` or `decisions`. `scripts/mutation_check_evaluation.py` breaks each check
 and requires a test to fail.

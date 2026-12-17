@@ -16,7 +16,12 @@ import (
 
 const SchemaVersion = "1.0.0"
 
-var sha256Pin = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+var (
+	sha256Pin   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	hex64       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	hostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+)
 
 type Policy struct {
 	SchemaVersion string           `json:"schema_version"`
@@ -59,6 +64,14 @@ type EvaluationPolicy struct {
 	// the adp-harness adapter). Absent or disabled: only `model: "scripted"` is issued. Enabled: every budget value is a hard ceiling (> 0) that is
 	// written into the authorization as capabilities.model_budget; skeval's runner refuses the request that would exceed it.
 	ProviderModel *ProviderModelPolicy `json:"provider_model,omitempty"`
+	// ADPHarness pins what an adp-harness evaluation must have run with to count at a production gate (docs/EVALUATION_ISSUER.md, section 2).
+	ADPHarness *ADPHarnessPolicy `json:"adp_harness,omitempty"`
+}
+
+// ADPHarnessPolicy pins the ADP agent harness drivers. At a production gate an adp-harness evaluation whose driver_digest is not listed here is
+// refused (SKGATE-EVALUATION-DRIVER-NOT-PINNED); absent or empty, no adp-harness evaluation counts for production.
+type ADPHarnessPolicy struct {
+	DriverDigests []string `json:"driver_digests"`
 }
 
 // ProviderModelPolicy enables provider-model evaluations for the issuer's assurance environment, with a hard budget (skeval evalauth.ModelBudget).
@@ -67,6 +80,32 @@ type ProviderModelPolicy struct {
 	MaxRequests     int  `json:"max_requests"`
 	MaxInputTokens  int  `json:"max_input_tokens"`
 	MaxOutputTokens int  `json:"max_output_tokens"`
+	// Attestation names the model-call attestation keys and the provider configurations a production adp-harness evaluation must be bound to
+	// (SKGATE-EVALUATION-MODEL-UNATTESTED, SKGATE-EVALUATION-PROVIDER-NOT-AUTHORIZED). Absent: no provider-model evaluation counts for production.
+	// It is admission policy and independent of Enabled (which only governs issuance of model=provider authorizations).
+	Attestation *ModelAttestationPolicy `json:"attestation,omitempty"`
+}
+
+// ModelAttestationPolicy authorizes the ADP provider service keys (key ids of purpose model-provider-attestation, sha256:<hex of sha256(raw
+// public key)>) and the provider configurations whose attested model calls count for production.
+type ModelAttestationPolicy struct {
+	KeyIDs    []string           `json:"key_ids"`
+	Providers []AttestedProvider `json:"providers"`
+}
+
+// AttestedProvider is one authorized provider configuration of ADP's release-bound plugin registry. A model_binding matches it when provider, host
+// and project are equal and model_ref and registry_digest are among the listed ones.
+type AttestedProvider struct {
+	Provider        string   `json:"provider"`
+	Host            string   `json:"host"`
+	Project         string   `json:"project"`
+	ModelRefs       []string `json:"model_refs"`
+	RegistryDigests []string `json:"registry_digests"`
+}
+
+// Authorizes reports whether the provider entry matches a binding's provider configuration exactly.
+func (a AttestedProvider) Authorizes(provider, host, project, modelRef, registryDigest string) bool {
+	return a.Provider == provider && a.Host == host && a.Project == project && slices.Contains(a.ModelRefs, modelRef) && slices.Contains(a.RegistryDigests, registryDigest)
 }
 
 // ProviderModelEnabled reports whether the policy grants model=provider authorizations (with a validated budget).
@@ -352,6 +391,86 @@ func (p Policy) validateEvaluation() error {
 			return fmt.Errorf("evaluation.provider_model: enabled requires a hard budget, max_requests, max_input_tokens and max_output_tokens must all be > 0")
 		case pm.MaxRequests < 0 || pm.MaxInputTokens < 0 || pm.MaxOutputTokens < 0:
 			return fmt.Errorf("evaluation.provider_model: budget values must not be negative")
+		}
+		if err := p.validateModelAttestation(pm.Attestation); err != nil {
+			return err
+		}
+	}
+	if ah := ev.ADPHarness; ah != nil {
+		if len(ah.DriverDigests) == 0 {
+			return fmt.Errorf("evaluation.adp_harness.driver_digests must pin at least one driver digest (omit adp_harness to pin none)")
+		}
+		if err := uniquePins("evaluation.adp_harness.driver_digests", ah.DriverDigests); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// uniquePins requires every entry to be sha256:<64 lowercase hex> and listed once.
+func uniquePins(where string, l []string) error {
+	seen := map[string]bool{}
+	for i, v := range l {
+		if !sha256Pin.MatchString(v) {
+			return fmt.Errorf("%s[%d]: %q is not sha256:<64 hex>", where, i, v)
+		}
+		if seen[v] {
+			return fmt.Errorf("%s[%d]: %q is listed twice", where, i, v)
+		}
+		seen[v] = true
+	}
+	return nil
+}
+
+// validateModelAttestation checks evaluation.provider_model.attestation. The attestation keys are a trust root of their own purpose
+// (model-provider-attestation): an id that is also an evaluation runner key or a trusted/approver key of this policy is refused.
+func (p Policy) validateModelAttestation(a *ModelAttestationPolicy) error {
+	if a == nil {
+		return nil
+	}
+	const where = "evaluation.provider_model.attestation"
+	if len(a.KeyIDs) == 0 {
+		return fmt.Errorf("%s.key_ids must list at least one model-call attestation key id", where)
+	}
+	if err := uniquePins(where+".key_ids", a.KeyIDs); err != nil {
+		return err
+	}
+	for _, id := range a.KeyIDs {
+		if p.Evaluation != nil && slices.Contains(p.Evaluation.RunnerKeys, id) {
+			return fmt.Errorf("%s.key_ids: %q is also an evaluation runner key: one key, one purpose", where, id)
+		}
+		for _, k := range append(append([]attestation.TrustedKey(nil), p.Signatures.TrustedKeys...), p.Capabilities.ApproverKeys...) {
+			if k.ID == id {
+				return fmt.Errorf("%s.key_ids: %q is also a trusted key of purpose %q: one key, one purpose", where, id, k.Purpose)
+			}
+		}
+	}
+	if len(a.Providers) == 0 {
+		return fmt.Errorf("%s.providers must list at least one authorized provider configuration", where)
+	}
+	for i, pr := range a.Providers {
+		at := fmt.Sprintf("%s.providers[%d]", where, i)
+		switch {
+		case strings.TrimSpace(pr.Provider) == "" || pr.Provider != strings.TrimSpace(pr.Provider):
+			return fmt.Errorf("%s.provider is required (registry provider id)", at)
+		case !hostPattern.MatchString(pr.Host):
+			return fmt.Errorf("%s.host %q must be a lowercase DNS host name (no scheme, port or path)", at, pr.Host)
+		case pr.Project != "" && !uuidPattern.MatchString(pr.Project):
+			return fmt.Errorf("%s.project must be a lowercase UUID or empty", at)
+		case len(pr.ModelRefs) == 0:
+			return fmt.Errorf("%s.model_refs must list at least one registry model ref", at)
+		case len(pr.RegistryDigests) == 0:
+			return fmt.Errorf("%s.registry_digests must list at least one registry digest", at)
+		}
+		for _, m := range pr.ModelRefs {
+			if strings.TrimSpace(m) == "" || m != strings.TrimSpace(m) {
+				return fmt.Errorf("%s.model_refs contains an empty or padded entry", at)
+			}
+		}
+		for _, d := range pr.RegistryDigests {
+			if !hex64.MatchString(d) {
+				return fmt.Errorf("%s.registry_digests: %q is not 64 lowercase hex", at, d)
+			}
 		}
 	}
 	return nil

@@ -173,7 +173,7 @@ FROM authorization_consumptions WHERE authorization_id = $1 AND attempt_id = $2`
 	if used >= a.MaxUses {
 		return ConsumeResult{}, ErrAuthorizationExhausted
 	}
-	c = Consumption{AuthorizationID: a.ID, AttemptID: in.AttemptID, RunID: in.RunID, UseNumber: used + 1, ConsumedAt: in.Now.UTC(), ConsumedBy: in.ConsumedBy}
+	c = Consumption{AuthorizationID: a.ID, AttemptID: in.AttemptID, RunID: in.RunID, UseNumber: used + 1, ConsumedAt: in.Now.UTC().Truncate(time.Microsecond), ConsumedBy: in.ConsumedBy}
 	// The primary key (authorization_id, attempt_id) and the unique (authorization_id, use_number) are the last line of defence: even a bug in
 	// the checks above cannot record a use twice.
 	if _, err = tx.Exec(`INSERT INTO authorization_consumptions (authorization_id, attempt_id, run_id, use_number, consumed_at, consumed_by) VALUES ($1,$2,$3,$4,$5,$6)`,
