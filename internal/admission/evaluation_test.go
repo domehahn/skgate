@@ -14,7 +14,9 @@ import (
 
 const evalTree = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
-// verifiedEvaluation is the Verified Evaluation of skeval (skeval pkg/record), field for field, as a map so tests can bend single members.
+// verifiedEvaluation is the Verified Evaluation of skeval (skeval pkg/record), field for field, as a map so tests can bend single members. The
+// default is a productive evaluation: adp-harness (the ADP agent harness with a real, runner-metered provider model) over the agent-driver bridge.
+// scriptedEvaluation bends it into a purely scripted (skeval-scripted, skrun native bridge) one.
 func verifiedEvaluation(pkg, tree string, now time.Time) map[string]any {
 	return map[string]any{
 		"schema_version": "skeval.verified-evaluation/v1",
@@ -22,8 +24,8 @@ func verifiedEvaluation(pkg, tree string, now time.Time) map[string]any {
 		"record_digest":  "sha256:" + strings.Repeat("1", 64), "spec_digest": "sha256:" + strings.Repeat("2", 64), "suite_digest": "sha256:" + strings.Repeat("3", 64),
 		"authorization_id": "ea-1", "authorization_digest": "sha256:" + strings.Repeat("4", 64), "task_id": "t", "run_id": "r",
 		"runner_key_id": "sha256:" + strings.Repeat("5", 64), "runner_identity": "runner", "runner_version": "1", "runner_digest": "sha256:" + strings.Repeat("6", 64),
-		"harness_digest": "sha256:" + strings.Repeat("7", 64), "isolation_backend": "skrun", "isolation_bridge": "skrun-evaluation-mode",
-		"policy_digest": "sha256:" + strings.Repeat("8", 64), "verifier_policy_digest": "sha256:" + strings.Repeat("9", 64), "model_mode": "scripted", "harness_adapter": "skeval-scripted",
+		"harness_digest": "sha256:" + strings.Repeat("7", 64), "isolation_backend": "adp-harness:docker", "isolation_bridge": "adp-harness-driver",
+		"policy_digest": "sha256:" + strings.Repeat("8", 64), "verifier_policy_digest": "sha256:" + strings.Repeat("9", 64), "model_mode": "provider", "harness_adapter": "adp-harness",
 		"counts":                map[string]any{"required": 6, "executed": 6, "passed": 6, "failed": 0, "skipped": 0, "errors": 0},
 		"coverage_sufficient":   true,
 		"executed_all_required": true,
@@ -32,6 +34,11 @@ func verifiedEvaluation(pkg, tree string, now time.Time) map[string]any {
 		"verified_at": now.UTC().Format(time.RFC3339), "expires_at": now.Add(2 * time.Hour).UTC().Format(time.RFC3339),
 		"verifier_key_id": "",
 	}
+}
+
+// scriptedEvaluation turns a verified evaluation into a purely scripted one: skeval's scripted harness in skrun's native evaluation mode.
+func scriptedEvaluation(m map[string]any) {
+	m["harness_adapter"], m["model_mode"], m["isolation_bridge"], m["isolation_backend"] = "skeval-scripted", "scripted", "skrun-evaluation-mode", "skrun"
 }
 
 func signVE(t *testing.T, priv ed25519.PrivateKey, keyName string, ve map[string]any, mutate func(map[string]any)) *attestation.DSSEEnvelope {
@@ -299,16 +306,31 @@ func decodeB64(t *testing.T, s string) string {
 
 func encodeB64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
-// Only an evaluation that ran in skrun's native evaluation mode counts; the interim production-envelope bridge (or anything else) is refused.
+// Only the bridge that belongs to the adapter counts: skrun's native evaluation mode for a command (scripted) evaluation, the agent-driver bridge for an
+// adp-harness evaluation. The interim production-envelope bridge, a fake sandbox or nothing is refused, and neither bridge counts for the other adapter.
 func TestOnlyNativeEvaluationsCount(t *testing.T) {
 	e := newEvalFx(t)
-	for _, bridge := range []string{"skrun-production-envelope", "fake-test", ""} {
+	for _, bridge := range []string{"skrun-production-envelope", "fake-test", "", "skrun-evaluation-mode"} {
 		d := e.evaluate(e.request(e.good(t, func(m map[string]any) { m["isolation_bridge"] = bridge }), evalTree), "")
 		if d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-NON-NATIVE") || d.SignedDecision != nil {
-			t.Errorf("bridge %q: %s %v", bridge, d.Decision, d.Reasons)
+			t.Errorf("adp-harness, bridge %q: %s %v", bridge, d.Decision, d.Reasons)
 		}
 	}
 	if d := e.evaluate(e.request(e.good(t, nil), evalTree), ""); d.Decision != Allow {
-		t.Fatalf("native: %s %v", d.Decision, d.Reasons)
+		t.Fatalf("adp-harness over the agent-driver bridge: %s %v", d.Decision, d.Reasons)
+	}
+	// a scripted evaluation (outside production, where it may count) needs skrun's native evaluation mode
+	e.pol.Environments = append(e.pol.Environments, "staging")
+	for _, bridge := range []string{"skrun-production-envelope", "fake-test", "", "adp-harness-driver"} {
+		req := e.request(e.good(t, func(m map[string]any) { scriptedEvaluation(m); m["isolation_bridge"] = bridge }), evalTree)
+		req.Environment = "staging"
+		if d := e.evaluate(req, ""); d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-NON-NATIVE") || d.SignedDecision != nil {
+			t.Errorf("scripted, bridge %q: %s %v", bridge, d.Decision, d.Reasons)
+		}
+	}
+	req := e.request(e.good(t, scriptedEvaluation), evalTree)
+	req.Environment = "staging"
+	if d := e.evaluate(req, ""); d.Decision != Allow {
+		t.Fatalf("scripted, native, staging: %s %v", d.Decision, d.Reasons)
 	}
 }

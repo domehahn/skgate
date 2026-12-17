@@ -99,3 +99,43 @@ func TestEvaluationPolicyValidation(t *testing.T) {
 		}
 	}
 }
+
+// evaluation.provider_model: enabled needs a hard budget (every value > 0); disabled or absent is valid; negative values are always refused.
+func TestProviderModelPolicyValidation(t *testing.T) {
+	for name, c := range map[string]struct {
+		pm *ProviderModelPolicy
+		ok bool
+	}{
+		"absent":               {nil, true},
+		"disabled, no budget":  {&ProviderModelPolicy{}, true},
+		"enabled with budget":  {&ProviderModelPolicy{Enabled: true, MaxRequests: 10, MaxInputTokens: 1000, MaxOutputTokens: 100}, true},
+		"enabled, no budget":   {&ProviderModelPolicy{Enabled: true}, false},
+		"enabled, no requests": {&ProviderModelPolicy{Enabled: true, MaxInputTokens: 1000, MaxOutputTokens: 100}, false},
+		"enabled, no input":    {&ProviderModelPolicy{Enabled: true, MaxRequests: 10, MaxOutputTokens: 100}, false},
+		"enabled, no output":   {&ProviderModelPolicy{Enabled: true, MaxRequests: 10, MaxInputTokens: 1000}, false},
+		"enabled, negative":    {&ProviderModelPolicy{Enabled: true, MaxRequests: -1, MaxInputTokens: 1000, MaxOutputTokens: 100}, false},
+		"disabled, negative":   {&ProviderModelPolicy{MaxOutputTokens: -5}, false},
+	} {
+		p := evalPolicy(t)
+		p.Evaluation.ProviderModel = c.pm
+		err := p.Validate()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err == nil && p.Evaluation.ProviderModelEnabled() != (c.pm != nil && c.pm.Enabled) {
+			t.Errorf("%s: ProviderModelEnabled", name)
+		}
+	}
+	var none *EvaluationPolicy
+	if none.ProviderModelEnabled() {
+		t.Fatal("no evaluation policy never enables provider mode")
+	}
+}
+
+func TestIsProductionEnvironment(t *testing.T) {
+	for env, want := range map[string]bool{"production": true, "prod": true, " Production ": true, "PROD": true, "staging": false, "preprod": false, "": false} {
+		if IsProductionEnvironment(env) != want {
+			t.Errorf("%q", env)
+		}
+	}
+}

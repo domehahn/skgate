@@ -55,6 +55,23 @@ type EvaluationPolicy struct {
 	// Executables are the binaries (commands AND interpreters) an evaluation may start, by base name and sha256 of the file. They are written into every
 	// authorization; skrun refuses to start any other file and skeval's verifier refuses a record whose receipt shows another one. At least one.
 	Executables []EvaluationExecutable `json:"executables"`
+	// ProviderModel lets a request ask for `model: "provider"` (a real model served by the skeval runner through its metered loopback endpoint, e.g. for
+	// the adp-harness adapter). Absent or disabled: only `model: "scripted"` is issued. Enabled: every budget value is a hard ceiling (> 0) that is
+	// written into the authorization as capabilities.model_budget; skeval's runner refuses the request that would exceed it.
+	ProviderModel *ProviderModelPolicy `json:"provider_model,omitempty"`
+}
+
+// ProviderModelPolicy enables provider-model evaluations for the issuer's assurance environment, with a hard budget (skeval evalauth.ModelBudget).
+type ProviderModelPolicy struct {
+	Enabled         bool `json:"enabled"`
+	MaxRequests     int  `json:"max_requests"`
+	MaxInputTokens  int  `json:"max_input_tokens"`
+	MaxOutputTokens int  `json:"max_output_tokens"`
+}
+
+// ProviderModelEnabled reports whether the policy grants model=provider authorizations (with a validated budget).
+func (ev *EvaluationPolicy) ProviderModelEnabled() bool {
+	return ev != nil && ev.ProviderModel != nil && ev.ProviderModel.Enabled
 }
 
 // EvaluationExecutable pins one binary of an evaluation.
@@ -238,8 +255,7 @@ func (p Policy) Validate() error {
 		}
 	}
 	for _, e := range p.Assurance.StandInEnvironments {
-		switch strings.ToLower(strings.TrimSpace(e)) {
-		case "production", "prod":
+		if IsProductionEnvironment(e) {
 			return fmt.Errorf("assurance.stand_in_environments: %q is a production environment, a stand-in evaluation never counts there", e)
 		}
 		if !slices.Contains(p.Environments, e) {
@@ -330,7 +346,26 @@ func (p Policy) validateEvaluation() error {
 	if ev.TTLSeconds < 0 || ev.TTLSeconds > MaxEvaluationTTLSeconds {
 		return fmt.Errorf("evaluation.ttl_seconds must be between 1 and %d", MaxEvaluationTTLSeconds)
 	}
+	if pm := ev.ProviderModel; pm != nil {
+		switch {
+		case pm.Enabled && (pm.MaxRequests <= 0 || pm.MaxInputTokens <= 0 || pm.MaxOutputTokens <= 0):
+			return fmt.Errorf("evaluation.provider_model: enabled requires a hard budget, max_requests, max_input_tokens and max_output_tokens must all be > 0")
+		case pm.MaxRequests < 0 || pm.MaxInputTokens < 0 || pm.MaxOutputTokens < 0:
+			return fmt.Errorf("evaluation.provider_model: budget values must not be negative")
+		}
+	}
 	return nil
+}
+
+// IsProductionEnvironment reports whether an environment name denotes production ("production" or "prod", case and surrounding space ignored).
+// Together with `skgate serve --production` (Evaluator.Production) it decides where the production evaluation rules apply: a stand-in never counts
+// there, and neither does a purely scripted evaluation (harness adapter skeval-scripted).
+func IsProductionEnvironment(env string) bool {
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "production", "prod":
+		return true
+	}
+	return false
 }
 
 // ValidateProduction adds the checks that only hold in production: no test-only switches.

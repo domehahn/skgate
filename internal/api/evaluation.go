@@ -24,7 +24,8 @@ import (
 //   - for a specification (spec digest + suite digest) that the policy pins,
 //   - to an evaluation runner key the policy lists,
 //   - when the requester is neither the artifact author nor the spec author and those two are different identities,
-//   - for an artifact that is not revoked or quarantined.
+//   - for an artifact that is not revoked or quarantined,
+//   - with model "provider" (a real, runner-metered model) only when policy.evaluation.provider_model enables it, with its hard budget.
 //
 // One issuance per (environment, run): the identical request returns the stored pair, anything else for the run is refused. skgate keeps no
 // consumption ledger for these: single use is spent by the runner (once) and by skrun (once per execution) in their own ledgers.
@@ -82,10 +83,24 @@ type evalCapabilites struct {
 	HostCredentials bool             `json:"host_credentials"`
 	DockerSocket    bool             `json:"docker_socket"`
 	WorkspaceWrite  bool             `json:"workspace_write"`
-	Model           string           `json:"model"`
+	Model           string           `json:"model"` // scripted | provider
+	ModelBudget     *evalModelBudget `json:"model_budget,omitempty"`
 	Limits          evalLimits       `json:"limits"`
 	Executables     []evalExecutable `json:"executables"`
 }
+
+// evalModelBudget mirrors skeval's evalauth.ModelBudget: present exactly when model is "provider", every value > 0.
+type evalModelBudget struct {
+	MaxRequests     int `json:"max_requests"`
+	MaxInputTokens  int `json:"max_input_tokens"`
+	MaxOutputTokens int `json:"max_output_tokens"`
+}
+
+// Model modes of an Evaluation Authorization (skeval evalauth.Capabilities.Model).
+const (
+	evalModelScripted = "scripted"
+	evalModelProvider = "provider"
+)
 
 type evalExecutable struct {
 	Name   string `json:"name"`
@@ -104,6 +119,9 @@ type evaluationRequest struct {
 	ArtifactAuthor string `json:"artifact_author"`
 	SpecAuthor     string `json:"spec_author"`
 	WorkspaceWrite bool   `json:"workspace_write"`
+	// Model is "scripted" (default when absent) or "provider". provider is granted only when policy.evaluation.provider_model is enabled, and the
+	// authorization then carries the policy's hard model_budget.
+	Model string `json:"model,omitempty"`
 }
 
 type evaluationResponse struct {
@@ -176,6 +194,21 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "SKGATE-EVALUATION-RUNNER-NOT-ALLOWED", "this evaluation runner key is not listed in policy.evaluation.runner_keys")
 		return
 	}
+	var budget *evalModelBudget
+	switch in.Model {
+	case "", evalModelScripted:
+		in.Model = evalModelScripted
+	case evalModelProvider:
+		if !ev.ProviderModelEnabled() {
+			writeErr(w, 403, "SKGATE-EVALUATION-PROVIDER-MODEL-NOT-ENABLED", "policy.evaluation.provider_model is not enabled (with a hard budget) for "+ev.Environment+": only model \"scripted\" is issued")
+			return
+		}
+		pm := ev.ProviderModel
+		budget = &evalModelBudget{MaxRequests: pm.MaxRequests, MaxInputTokens: pm.MaxInputTokens, MaxOutputTokens: pm.MaxOutputTokens}
+	default:
+		bad("model must be \"scripted\" or \"provider\"")
+		return
+	}
 	if in.WorkspaceWrite && !ev.AllowWorkspaceWrite {
 		writeErr(w, 403, "SKGATE-EVALUATION-WORKSPACE-WRITE", "policy.evaluation does not allow a writable workspace")
 		return
@@ -207,7 +240,7 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 			SchemaVersion: EvaluationAuthorizationSchema, AuthorizationID: id, Purpose: "evaluation", Environment: ev.Environment, Audience: audience,
 			ArtifactDigest: in.ArtifactDigest, PackageDigest: in.PackageDigest, SpecDigest: in.SpecDigest, SuiteDigest: in.SuiteDigest, RunnerKeyID: in.RunnerKeyID,
 			TaskID: in.TaskID, RunID: in.RunID, IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(ttl).Format(time.RFC3339),
-			Capabilities: evalCapabilites{Network: "none", Secrets: []string{}, WorkspaceWrite: in.WorkspaceWrite, Model: "scripted", Limits: evalLimits{
+			Capabilities: evalCapabilites{Network: "none", Secrets: []string{}, WorkspaceWrite: in.WorkspaceWrite, Model: in.Model, ModelBudget: budget, Limits: evalLimits{
 				TimeoutSeconds: ev.Limits.TimeoutSeconds, MaxMemoryMB: ev.Limits.MaxMemoryMB, MaxPIDs: ev.Limits.MaxPIDs, MaxOutputBytes: ev.Limits.MaxOutputBytes,
 				MaxCPUSeconds: ev.Limits.MaxCPUSeconds, MaxExecutions: ev.Limits.MaxExecutions}, Executables: exePins(ev.Executables)},
 			IssuedBy: s.evalSigner.Issuer(), KeyID: s.evalSigner.KeyID(),
@@ -246,14 +279,19 @@ func (s *Server) issueEvaluation(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(stored.Envelope, &sp)
 	s.logger.Info("audit event", "action", "issue-evaluation-authorization", "authorization_id", stored.ID, "run_id", stored.RunID, "task_id", stored.TaskID,
 		"tree_digest", in.ArtifactDigest, "package_digest", in.PackageDigest, "spec_digest", in.SpecDigest, "runner_key_id", in.RunnerKeyID,
-		"artifact_author", in.ArtifactAuthor, "spec_author", in.SpecAuthor, "environment", stored.Environment, "actor", principal.Subject, "existing", existing)
+		"artifact_author", in.ArtifactAuthor, "spec_author", in.SpecAuthor, "model", in.Model, "environment", stored.Environment, "actor", principal.Subject, "existing", existing)
 	// 200 for a new and for a repeated request alike; `existing` tells them apart
 	writeJSON(w, 200, evaluationResponse{AuthorizationID: stored.ID, Existing: existing, RunnerAuthorization: sp.Runner, SkrunAuthorization: sp.Skrun})
 }
 
 // requestFingerprint is what makes a repeated request recognisable: every member that shapes the authorization.
+// The model is a member only when it is "provider", so the fingerprint of a scripted request is the one issued before provider mode existed.
 func requestFingerprint(in evaluationRequest, env string) string {
-	b, _ := json.Marshal([]any{env, in.RunID, in.TaskID, in.ArtifactDigest, in.PackageDigest, in.SpecDigest, in.SuiteDigest, in.RunnerKeyID, in.ArtifactAuthor, in.SpecAuthor, in.WorkspaceWrite})
+	members := []any{env, in.RunID, in.TaskID, in.ArtifactDigest, in.PackageDigest, in.SpecDigest, in.SuiteDigest, in.RunnerKeyID, in.ArtifactAuthor, in.SpecAuthor, in.WorkspaceWrite}
+	if in.Model == evalModelProvider {
+		members = append(members, "model:"+evalModelProvider)
+	}
+	b, _ := json.Marshal(members)
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }

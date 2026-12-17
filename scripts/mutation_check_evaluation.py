@@ -76,7 +76,17 @@ M = [
     ("admission: stand-in evaluation counts", "internal/admission/evaluator.go", "case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter &&", "case false && res.HarnessAdapter != ScriptedHarnessAdapter &&", ADM, False),
     ("admission: stand-in accepted for any environment", "internal/admission/evaluator.go", "slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)", "true", ADM, False),
     ("policy: production accepts stand-in environments", "internal/policy/policy.go", "if len(p.Assurance.StandInEnvironments) > 0 {", "if false {", POL, False),
-    ("policy: stand-in environment named production accepted", "internal/policy/policy.go", 'case "production", "prod":\n\t\t\treturn fmt.Errorf("assurance.stand_in_environments', 'case "\x00":\n\t\t\treturn fmt.Errorf("assurance.stand_in_environments', ADM + " " + POL, False),
+    ("policy: stand-in environment named production accepted", "internal/policy/policy.go", 'case "production", "prod":\n\t\treturn true', 'case "\x00":\n\t\treturn true', ADM + " " + POL, False),
+    # adp-harness: production rests on the ADP agent harness with a real model, never on a purely scripted evaluation
+    ("admission: scripted-only evaluation counts for production", "internal/admission/evaluator.go", "res.HarnessAdapter == ScriptedHarnessAdapter && productionGate:", "false && productionGate:", ADM, False),
+    ("admission: --production server does not apply the production rule", "internal/admission/evaluator.go", "productionGate := e.Production || policy.IsProductionEnvironment(req.Environment)", "productionGate := policy.IsProductionEnvironment(req.Environment)", ADM, False),
+    ("admission: adp-harness without provider model counts", "internal/admission/evaluator.go", "res.HarnessAdapter == ADPHarnessAdapter && res.ModelMode != ProviderModelMode:", "false:", ADM, False),
+    ("admission: adp-harness bridge not checked", "internal/admission/evaluator.go", "res.HarnessAdapter == ADPHarnessAdapter && res.Bridge != ADPHarnessBridge:", "false:", ADM, False),
+    ("admission: agent bridge accepted for a scripted evaluation", "internal/admission/evaluator.go", "res.HarnessAdapter != ADPHarnessAdapter && res.Bridge != NativeEvaluationBridge:", "res.HarnessAdapter != ADPHarnessAdapter && res.Bridge != NativeEvaluationBridge && res.Bridge != ADPHarnessBridge:", ADM, False),
+    ("issuer: provider model issued without policy enablement", "internal/api/evaluation.go", "if !ev.ProviderModelEnabled() {", "if false {", API, False),
+    ("issuer: provider budget not carried", "internal/api/evaluation.go", "Model: in.Model, ModelBudget: budget,", "Model: in.Model,", API, False),
+    ("issuer: model not bound into the run fingerprint", "internal/api/evaluation.go", 'members = append(members, "model:"+evalModelProvider)', "_ = members", API, False),
+    ("policy: provider model enabled without a budget", "internal/policy/policy.go", "case pm.Enabled && (pm.MaxRequests <= 0 || pm.MaxInputTokens <= 0 || pm.MaxOutputTokens <= 0):", "case false:", POL, False),
     # cycle 2: production trust registry, atomic revocation at consume, semantic evidence verification, trust bundle rollback protection
     ("production: trust bundle not required", "internal/policy/policy.go", "if !p.Signatures.TrustBundle {\n\t\treturn fmt.Errorf(\"production requires", "if false {\n\t\treturn fmt.Errorf(\"production requires", "./cmd/skgate -run ProductionRefuses", False),
     ("production: inline keys next to a registry accepted", "internal/policy/policy.go", "if p.Signatures.TrustBundle && !p.registryApplied {", "if false {", POL, False),

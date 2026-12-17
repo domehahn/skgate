@@ -21,27 +21,41 @@ key; skgate refuses to start when they are equal):
   "pinned_specs": [{"spec_digest": "sha256:..", "suite_digest": "sha256:.."}],
   "runner_keys": ["sha256:<evaluation-runner key id>"],
   "limits": {"timeout_seconds": 60, "max_memory_mb": 512, "max_pids": 128, "max_output_bytes": 1048576, "max_cpu_seconds": 60, "max_executions": 16},
-  "allow_workspace_write": false, "ttl_seconds": 600
+  "allow_workspace_write": false, "ttl_seconds": 600,
+  "provider_model": {"enabled": true, "max_requests": 40, "max_input_tokens": 200000, "max_output_tokens": 30000}
 }
 ```
+
+`provider_model` is optional. Absent or `"enabled": false`, only `model: scripted` is issued. With `"enabled": true` every budget value
+(`max_requests`, `max_input_tokens`, `max_output_tokens`) must be > 0 (policy validation refuses the policy otherwise; negative values are refused
+in any case): it is the hard ceiling skeval's runner meters the real model against. The `evaluation` block serves exactly one assurance environment, so
+`provider_model` is per environment by construction.
 
 `POST /api/v1/evaluation-authorizations`, role `evaluation-issuer` (token `SKGATE_EVALUATION_ISSUER_TOKEN`; the admin token also works; the production
 `authorizer`, `runner`, `evaluator` and every other role get 403, and the evaluation issuer can do nothing else):
 
 ```json
 {"run_id":"run-1","task_id":"task-1","artifact_digest":"sha256:<tree>","package_digest":"sha256:<archive>","spec_digest":"sha256:..","suite_digest":"sha256:..",
- "runner_key_id":"sha256:..","artifact_author":"jwt:alice","spec_author":"jwt:bob","workspace_write":false}
+ "runner_key_id":"sha256:..","artifact_author":"jwt:alice","spec_author":"jwt:bob","workspace_write":false,"model":"scripted"}
 ```
+
+`model` is optional: absent or `"scripted"` issues a scripted authorization (unchanged); `"provider"` asks for a real model (needed by skeval's
+`adp-harness` adapter, which runs the agent cases in the ADP agent harness through a metered loopback model endpoint). A provider authorization is
+granted only when `policy.evaluation.provider_model.enabled` is true; it then carries `capabilities.model: "provider"` and
+`capabilities.model_budget: {"max_requests", "max_input_tokens", "max_output_tokens"}` copied from the policy (skeval `evalauth.ModelBudget`; a scripted
+authorization carries no `model_budget` member). Without the policy switch the request is refused with 403 `SKGATE-EVALUATION-PROVIDER-MODEL-NOT-ENABLED`;
+any other `model` value is 400 `SKGATE-EVALUATION-INVALID`. The model is part of the run's one issuance: a provider request for a run that already holds a
+scripted authorization (or the reverse) is 409. Nothing else changes in provider mode: network `none`, no secrets, grants all false.
 
 Answer `200 {"authorization_id","existing"?,"runner_authorization":<DSSE>,"skrun_authorization":<DSSE>}` (200 for a new and a repeated request alike). Both are
 DSSE `application/vnd.skeval.evaluation-authorization.v1+json`, signed by the evaluation-authorizer key, byte-identical twins except `audience`
 (`skeval-runner` / `skrun-evaluation`) and `authorization_id`. Payload: `environment` = `policy.evaluation.environment` (always `assurance-*`, never an
 admission environment), `purpose: evaluation`, the tree and package digest, the pinned spec and suite digest, the runner key id, task and run id,
 `capabilities` (network `none`, no secrets, no production data/host credentials/docker socket, `workspace_write` only if requested AND allowed, model
-`scripted`, the policy limits including `max_executions`), `grants` all false, validity `ttl_seconds` (default 600, at most 3600).
+`scripted`, or `provider` with `model_budget` as described above, the policy limits including `max_executions`), `grants` all false, validity `ttl_seconds` (default 600, at most 3600).
 
 Refused (all with a stable code): a specification that the policy does not pin (`SKGATE-EVALUATION-SPEC-NOT-PINNED`); a runner key the policy does not list
-(`-RUNNER-NOT-ALLOWED`); the **requester** (the authenticated principal, never a body member) being the artifact author or the spec author, or the two authors being the
+(`-RUNNER-NOT-ALLOWED`); `model: provider` without `policy.evaluation.provider_model.enabled` (`-PROVIDER-MODEL-NOT-ENABLED`); the **requester** (the authenticated principal, never a body member) being the artifact author or the spec author, or the two authors being the
 same identity (`-SEPARATION`); a writable workspace the policy does not allow; an artifact that is revoked or quarantined (403); a run that already has a
 different authorization (409; the identical request returns the stored pair); malformed digests, ids or unknown members (400). Issuance is audit-logged
 (`issue-evaluation-authorization`: authorization id, run, task, tree/package/spec digest, runner key, both authors, actor).
@@ -71,7 +85,21 @@ refused) and then checked:
 | `subject.package_digest` equals the requested subject digest, `subject.tree_digest` and `subject.artifact_digest` equal the **signed** `subject.tree_digest` of the security evidence (evidence without one: refused) | `-SUBJECT-MISMATCH` |
 | evidence not signed/valid | `-UNBOUND` |
 | none presented although required | `SKGATE-EVALUATION-MISSING` |
-| `isolation_bridge` is not `skrun-evaluation-mode` (the removed interim bridge, a fake sandbox, nothing) | `SKGATE-EVALUATION-NON-NATIVE` |
+| `harness_adapter` is `stand-in` outside `assurance.stand_in_environments`, empty or unknown | `SKGATE-EVALUATION-STAND-IN` |
+| `harness_adapter` is `adp-harness` but `model_mode` is not `provider` | `SKGATE-EVALUATION-PROVIDER-MODEL-REQUIRED` |
+| `harness_adapter` is `skeval-scripted` (purely scripted) and the admission is a production one (see below) | `SKGATE-EVALUATION-SCRIPTED-ONLY` |
+| `isolation_bridge` is not the adapter's bridge: `adp-harness-driver` for `adp-harness`, `skrun-evaluation-mode` for every other adapter (the removed interim bridge, a fake sandbox, nothing, or the other adapter's bridge) | `SKGATE-EVALUATION-NON-NATIVE` |
+
+**Production rule.** A production admission must not rest on a stand-in or on a purely scripted evaluation. An admission is a production one when
+skgate runs with `--production` (every environment it serves) or the environment is named `production` or `prod` (case-insensitive,
+`policy.IsProductionEnvironment`). There only `adp-harness` with `model_mode: provider` (over the `adp-harness-driver` bridge) counts. Outside
+production a `skeval-scripted` evaluation (over `skrun-evaluation-mode`) still counts, so staging/test environments keep working with scripted suites.
+`require_complete` and `require_evaluation` are unchanged and still apply in full to an adp-harness evaluation.
+
+**Agent driver pin: not implemented in skgate.** skeval's verifier can pin agent driver digests (`allowed_agent_driver_digests` in the verifier
+policy), but the signed Verified Evaluation does not carry the driver name or digest (only `harness_digest`, the runner's harness), so skgate has
+nothing signed to compare an `assurance.allowed_agent_driver_digests` list with. Pin drivers in the skeval verifier policy; the verifier policy digest
+is in the Verified Evaluation (`verifier_policy_digest`).
 
 The `evaluation` check is then derived exactly as in skeval `EVALUATION_RECORD.md` section 6, and recorded in the decision (`evaluation_check`,
 `evaluation_record_digest`):
@@ -87,7 +115,7 @@ A verified evaluation that IS presented is verified and applied even when `requi
 
 `internal/admission/evaluation_test.go` (derivation, every refusal, key purposes, tampering, payload types), `internal/api/evaluation_issuer_test.go`
 (the twin pair as skeval verifies it, roles, pinning, runner keys, separation of duties, revocation, idempotency, no decision minted, not consumable as an execution authorization),
-`internal/policy/evaluation_test.go`, and `cmd/skgate/evaluation_processes_test.go`: two real `skgate serve --production` processes on one real
+`internal/policy/evaluation_test.go`, `internal/admission/adp_harness_test.go` (production rule: adp-harness with a provider model admitted, scripted-only refused in production and on a `--production` server, scripted accepted outside production, adp-harness without a provider model refused), `internal/api/evaluation_provider_model_test.go` (provider authorization only with policy enablement, the budget in both twins, scripted issuance unchanged), and `cmd/skgate/evaluation_processes_test.go`: two real `skgate serve --production` processes on one real
 PostgreSQL (docker, `postgres:16`): 12 concurrent issuances of one run over both processes yield one authorization, both return the same stored pair, neither will
 consume it, no row in `authorization_consumptions` or `decisions`. `scripts/mutation_check_evaluation.py` breaks each check
 and requires a test to fail.
@@ -120,13 +148,15 @@ The file store's `IsRevoked` / `IsQuarantined` filtered by the queried environme
 
 The record names what stood in for the agent harness (`model.adapter`) and the signed Verified Evaluation repeats it as `harness_adapter`.
 
-* `skeval-scripted` is skeval's deterministic tool-call harness around the skill's real code in the real sandbox. It is the only adapter that feeds
-  production evidence. It is NOT the ADP agent harness: no agent or model decides anything, so the evaluation shows how the skill's code behaves under the
-  specified cases, not how an agent that uses the skill behaves.
+* `adp-harness` (skeval >= the adp-harness adapter): the cases were executed by the ADP agent harness (a pinned driver) with a REAL model that the
+  skeval runner serves through a metered loopback endpoint (`model_mode: provider`, `requests > 0`, bridge `adp-harness-driver`). It is the adapter a
+  production admission rests on. The evaluation authorization for such a run must be `model: provider` (see `provider_model` above).
+* `skeval-scripted` is skeval's deterministic tool-call harness around the skill's real code in the real sandbox. It is NOT the ADP agent harness: no
+  agent or model decides anything, so the evaluation shows how the skill's code behaves under the specified cases, not how an agent that uses the
+  skill behaves. It no longer counts for production (`SKGATE-EVALUATION-SCRIPTED-ONLY`); outside production it still counts.
 * `stand-in` (`skeval eval --stand-in`: a test double or fake agent) is labelled in the record. skil fails the `evaluation` check for it (override
   `--allow-stand-in-evaluation`, test only; the hardened signing service never accepts it) and skgate denies it with `SKGATE-EVALUATION-STAND-IN` unless
   `assurance.stand_in_environments` names the (non-production) environment; `--production` refuses a policy that lists any. An unlabelled or unknown
   adapter is treated like a stand-in.
-* **Gap:** an evaluation against the real ADP agent harness (adp/harness_runtime.py, a Temporal activity needing model credentials and the cluster) cannot
-  run in the evaluation sandbox, which has no network and no secrets by design; no native adapter for it exists. This must be decided by the platform
-  owner (what would count as an evaluation of agent behaviour) before such an adapter is built.
+* The earlier gap (no adapter for the real ADP agent harness) is closed by skeval's `adp-harness` adapter: the agent runs in the pinned driver's
+  sandbox, the model credentials stay with the skeval runner, and the driver only reaches the runner's metered loopback endpoint.
