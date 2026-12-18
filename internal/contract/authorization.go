@@ -110,7 +110,10 @@ func (s *Signer) SignPayload(payloadType string, v any) (attestation.DSSEEnvelop
 	if err != nil {
 		return attestation.DSSEEnvelope{}, err
 	}
-	sig := ed25519.Sign(s.priv, attestation.PAE(payloadType, raw))
+	sig, err := s.signMessage(attestation.PAE(payloadType, raw))
+	if err != nil {
+		return attestation.DSSEEnvelope{}, err
+	}
 	return attestation.DSSEEnvelope{
 		PayloadType: payloadType,
 		Payload:     base64.StdEncoding.EncodeToString(raw),
