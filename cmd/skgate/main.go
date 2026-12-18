@@ -171,8 +171,10 @@ func runEvaluate(args []string) error {
 	dd := fs.String("data-dir", "./data", "data directory for file store")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN connection string for postgres engine")
-	keyFile := fs.String("decision-key-file", "", "hex Ed25519 private key; signs ALLOW decisions (Decision Contract v1)")
-	prod := fs.Bool("production", false, "refuse test-only policy switches and inline trust roots, require --decision-key-file and a trust registry")
+	var keys signerFlags
+	keys.register(fs, false)
+	gateID := fs.String("gate-id", os.Getenv("SKGATE_GATE_ID"), "identity of this gate, signed into Decision Contract v1.1 (required with --production)")
+	prod := fs.Bool("production", false, "refuse test-only policy switches, inline trust roots and file keys; require the production invariants, a Transit decision key, a gate id and a trust registry")
 	bundleFile := fs.String("trust-bundle", "", "root-signed trust registry (required by --production)")
 	rootKeyFile := fs.String("trust-root-key-file", "", "pinned root public key(s), hex, one per line")
 	trustState := fs.String("trust-state", "", "persistent state of the installed registry")
@@ -204,8 +206,23 @@ func runEvaluate(args []string) error {
 		if err := p.ValidateProduction(); err != nil {
 			return err
 		}
-		if *keyFile == "" {
-			return errors.New("--production requires --decision-key-file")
+		if keys.keyFile == "" && keys.transitAddr == "" {
+			return errors.New("--production requires --decision-key-transit (a decision key in OpenBao Transit)")
+		}
+		if keys.keyFile != "" {
+			return errFileKeyInProduction("decision", "--decision-key-transit")
+		}
+	}
+	if err := checkGateID(*gateID, *prod); err != nil {
+		return err
+	}
+	signer, err := keys.decisionSigner()
+	if err != nil {
+		return err
+	}
+	if *prod {
+		if err := requireCustody(signer, "decision", "--decision-key-transit"); err != nil {
+			return err
 		}
 	}
 
@@ -213,15 +230,11 @@ func runEvaluate(args []string) error {
 	if err != nil {
 		return fmt.Errorf("storage initialization failed: %w", err)
 	}
-	evaluator := admission.New(p).WithProduction(*prod)
+	evaluator := admission.New(p).WithProduction(*prod).WithGateID(*gateID)
 	if st != nil {
 		evaluator = evaluator.WithRevocations(st).WithQuarantines(st)
 	}
-	if *keyFile != "" {
-		signer, err := contract.LoadSigner(*keyFile, "")
-		if err != nil {
-			return err
-		}
+	if signer != nil {
 		evaluator = evaluator.WithSigner(signer)
 	}
 
@@ -444,12 +457,17 @@ func runReassess(args []string) error {
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN for postgres engine")
-	keyFile := fs.String("decision-key-file", "", "hex Ed25519 private key; signs ALLOW decisions (Decision Contract v1)")
+	var keys signerFlags
+	keys.register(fs, false)
+	gateID := fs.String("gate-id", os.Getenv("SKGATE_GATE_ID"), "identity of this gate, signed into Decision Contract v1.1")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *pp == "" {
 		return errors.New("--policy is required")
+	}
+	if err := checkGateID(*gateID, false); err != nil {
+		return err
 	}
 	p, err := policy.Load(*pp)
 	if err != nil {
@@ -463,12 +481,12 @@ func runReassess(args []string) error {
 	if err != nil {
 		return err
 	}
-	evaluator := admission.New(p).WithRevocations(st).WithQuarantines(st)
-	if *keyFile != "" {
-		signer, err := contract.LoadSigner(*keyFile, "")
-		if err != nil {
-			return err
-		}
+	evaluator := admission.New(p).WithRevocations(st).WithQuarantines(st).WithGateID(*gateID)
+	signer, err := keys.decisionSigner()
+	if err != nil {
+		return err
+	}
+	if signer != nil {
 		evaluator = evaluator.WithSigner(signer)
 	}
 	var newDecisions []admission.Decision
@@ -722,9 +740,10 @@ func runServe(args []string) error {
 	dsn := fs.String("dsn", os.Getenv("SKGATE_STORAGE_DSN"), "database DSN for postgres engine")
 	issuer := fs.String("oidc-issuer", os.Getenv("SKGATE_OIDC_ISSUER"), "expected OIDC JWT issuer (iss)")
 	audience := fs.String("oidc-audience", os.Getenv("SKGATE_OIDC_AUDIENCE"), "expected OIDC JWT audience (aud)")
-	prod := fs.Bool("production", false, "fail closed: refuse test-only policy switches, require a decision key")
-	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "hex Ed25519 private key that signs ALLOW decisions (Decision Contract v1); required with --production")
-	evalKeyFile := fs.String("evaluation-authorizer-key-file", os.Getenv("SKGATE_EVALUATION_AUTHORIZER_KEY_FILE"), "hex Ed25519 private key that signs Evaluation Authorizations (assurance mode, policy.evaluation); must differ from the decision key")
+	prod := fs.Bool("production", false, "fail closed: refuse test-only policy switches and file keys, require the production invariants, a Transit decision key and a gate id")
+	var keys signerFlags
+	keys.register(fs, true)
+	gateID := fs.String("gate-id", os.Getenv("SKGATE_GATE_ID"), "identity of this gate, signed into Decision Contract v1.1 and the revocation feed (required with --production)")
 	bundleFile := fs.String("trust-bundle", os.Getenv("SKGATE_TRUST_BUNDLE"), "root-signed trust registry (DSSE application/vnd.skgate.trust-registry.v1+json); required when the policy says signatures.trust_bundle")
 	rootKeyFile := fs.String("trust-root-key-file", os.Getenv("SKGATE_TRUST_ROOT_KEY_FILE"), "pinned root public key(s), hex, one per line (the only thing trusted out of band)")
 	trustState := fs.String("trust-state", os.Getenv("SKGATE_TRUST_STATE"), "persistent state of the installed registry (rollback and chain protection)")
@@ -758,18 +777,31 @@ func runServe(args []string) error {
 	if p, err = applyTrustBundle(p, *bundleFile, *rootKeyFile, *trustState, *trustGenesis, time.Now()); err != nil {
 		return err
 	}
-	var signer *contract.Signer
-	if *keyFile != "" {
-		if signer, err = contract.LoadSigner(*keyFile, ""); err != nil {
-			return err
-		}
-	}
 	if *prod {
 		if err := p.ValidateProduction(); err != nil {
 			return err
 		}
-		if signer == nil {
-			return errors.New("--production requires --decision-key-file: skrun accepts only signed decisions")
+		// D8: production never reads a key file; the decision (and evaluation-authorizer) keys live in OpenBao Transit.
+		if keys.keyFile != "" {
+			return errFileKeyInProduction("decision", "--decision-key-transit")
+		}
+		if keys.evalKeyFile != "" {
+			return errFileKeyInProduction("evaluation-authorizer", "--evaluation-authorizer-key-transit-key")
+		}
+		if keys.transitAddr == "" {
+			return errors.New("--production requires --decision-key-transit: skrun accepts only signed decisions, and production keys live in OpenBao Transit (decision D8)")
+		}
+	}
+	if err := checkGateID(*gateID, *prod); err != nil {
+		return err
+	}
+	signer, err := keys.decisionSigner()
+	if err != nil {
+		return err
+	}
+	if *prod {
+		if err := requireCustody(signer, "decision", "--decision-key-transit"); err != nil {
+			return err
 		}
 	}
 	st, err := store.NewStore(*storage, *dd, *dsn)
@@ -782,28 +814,33 @@ func runServe(args []string) error {
 	if st, err = guardStore(intCtx, st, signer, ifl, *integrityEvery, *prod, logger); err != nil {
 		return err
 	}
-	ev := admission.New(p).WithRevocations(st).WithQuarantines(st)
+	ev := admission.New(p).WithRevocations(st).WithQuarantines(st).WithGateID(*gateID)
 	ev.DecisionTTL = *ttl
 	if signer != nil {
 		ev = ev.WithSigner(signer)
-		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex())
+		logger.Info("decision signing enabled", "key_id", signer.KeyID(), "public_key_hex", signer.PublicKeyHex(), "key_custody", signer.Custody(), "gate_id", ev.GateID)
 	}
 	srvAPI := api.New(ev, st, token, *prod, logger)
 	if p.Evaluation != nil {
-		if *evalKeyFile == "" {
-			return errors.New("policy.evaluation is configured: --evaluation-authorizer-key-file is required (a key distinct from the decision key)")
-		}
-		es, err := contract.LoadSigner(*evalKeyFile, "skgate-evaluation-authorizer")
+		es, err := keys.evaluationSigner()
 		if err != nil {
 			return err
+		}
+		if es == nil {
+			return errors.New("policy.evaluation is configured: --evaluation-authorizer-key-transit-key (or, outside production, --evaluation-authorizer-key-file) is required (a key distinct from the decision key)")
+		}
+		if *prod {
+			if err := requireCustody(es, "evaluation-authorizer", "--evaluation-authorizer-key-transit-key"); err != nil {
+				return err
+			}
 		}
 		if signer != nil && es.KeyID() == signer.KeyID() {
 			return errors.New("the evaluation-authorizer key must not be the decision key")
 		}
 		srvAPI.WithEvaluationSigner(es)
 		logger.Info("evaluation authorizer enabled", "key_id", es.KeyID(), "public_key_hex", es.PublicKeyHex())
-	} else if *evalKeyFile != "" {
-		return errors.New("--evaluation-authorizer-key-file without policy.evaluation")
+	} else if keys.evalKeyFile != "" || keys.evalTransitKey != "" {
+		return errors.New("an evaluation-authorizer key without policy.evaluation")
 	}
 	authenticator, err := buildAuthenticator(token, *issuer, *audience, os.Getenv)
 	if err != nil {

@@ -24,6 +24,7 @@ import (
 	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/testutil"
+	"github.com/domehahn/skgate/internal/testutil/transitstub"
 	"github.com/domehahn/skgate/internal/trustbundle"
 )
 
@@ -88,12 +89,13 @@ type proc struct {
 	log *bytes.Buffer
 }
 
-func startSkgate(t *testing.T, bin, polFile, keyFile, evalKeyFile, dsn string, trust ...string) *proc {
+// startSkgate starts a production process whose decision and evaluation-authorizer keys live in the loopback Transit stub ts (D8).
+func startSkgate(t *testing.T, bin, polFile string, ts *transitstub.Stub, dsn string, trust ...string) *proc {
 	t.Helper()
 	port := freePort(t)
-	cmd := exec.Command(bin, "serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--evaluation-authorizer-key-file", evalKeyFile, "--storage", "postgres", "--dsn", dsn, "--trust-bundle", trust[0], "--trust-root-key-file", trust[1], "--trust-state", trust[2], "--trust-genesis",
+	cmd := exec.Command(bin, "serve", "--production", "--gate-id", "evalproc", "--policy", polFile, "--decision-key-transit", ts.URL, "--evaluation-authorizer-key-transit-key", "skgate-evaluation-authorizer", "--storage", "postgres", "--dsn", dsn, "--trust-bundle", trust[0], "--trust-root-key-file", trust[1], "--trust-state", trust[2], "--trust-genesis",
 		"--addr", fmt.Sprintf("127.0.0.1:%d", port), "--data-dir", t.TempDir())
-	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+procAdminTok, "SKGATE_RUNNER_TOKEN="+procRunnerTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+procIssuerTok)
+	cmd.Env = append(os.Environ(), "SKGATE_TRANSIT_TOKEN="+ts.Token, "SKGATE_API_TOKEN="+procAdminTok, "SKGATE_RUNNER_TOKEN="+procRunnerTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+procIssuerTok)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	if err := cmd.Start(); err != nil {
@@ -153,16 +155,11 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	if err := os.WriteFile(polFile, pb, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, sk, _ := ed25519.GenerateKey(rand.Reader)
-	keyFile := filepath.Join(dir, "decision.key")
-	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(sk)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, esk, _ := ed25519.GenerateKey(rand.Reader)
-	evalKeyFile := filepath.Join(dir, "evaluation-authorizer.key")
-	if err := os.WriteFile(evalKeyFile, []byte(hex.EncodeToString(esk)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// D8: the production keys live in OpenBao Transit (here the loopback stub), never in files
+	ts := transitstub.New()
+	t.Cleanup(ts.Close)
+	ts.AddKey("skgate-decision", nil)
+	ts.AddKey("skgate-evaluation-authorizer", nil)
 	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
 	benv, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
 		TrustedKeys: []attestation.TrustedKey{ek, vk}})
@@ -173,8 +170,8 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	bundleFile, rootFile := filepath.Join(dir, "bundle.json"), filepath.Join(dir, "root.pub")
 	_ = os.WriteFile(bundleFile, bb, 0o600)
 	_ = os.WriteFile(rootFile, []byte(hex.EncodeToString(rootPub)+"\n"), 0o600)
-	a := startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn, bundleFile, rootFile, filepath.Join(dir, "state-a.json"))
-	b := startSkgate(t, bin, polFile, keyFile, evalKeyFile, dsn, bundleFile, rootFile, filepath.Join(dir, "state-b.json"))
+	a := startSkgate(t, bin, polFile, ts, dsn, bundleFile, rootFile, filepath.Join(dir, "state-a.json"))
+	b := startSkgate(t, bin, polFile, ts, dsn, bundleFile, rootFile, filepath.Join(dir, "state-b.json"))
 	procs := []*proc{a, b}
 
 	req := map[string]any{"run_id": "proc-run-1", "task_id": "task-1", "artifact_digest": procTree, "package_digest": procPkg, "spec_digest": procSpec, "suite_digest": procSuite,

@@ -44,7 +44,12 @@ type Evaluator struct {
 	Production bool
 	// DecisionTTL bounds the validity of a decision (default 24h); it never outlives the signed evidence it rests on.
 	DecisionTTL time.Duration
+	// GateID is the configured identity of this gate (skgate --gate-id). It is signed, with Production, into the Decision Contract v1.1 envelope.
+	GateID string
 }
+
+// UnnamedGateID is the gate id of a non-production gate that was given none.
+const UnnamedGateID = "unnamed-nonproduction-gate"
 
 const inTotoPayloadType = "application/vnd.in-toto+json"
 
@@ -68,6 +73,12 @@ func (e Evaluator) WithQuarantines(qc QuarantineChecker) Evaluator {
 
 func (e Evaluator) WithSigner(s *contract.Signer) Evaluator {
 	e.Signer = s
+	return e
+}
+
+// WithGateID sets the gate identity signed into v1.1 decisions.
+func (e Evaluator) WithGateID(id string) Evaluator {
+	e.GateID = id
 	return e
 }
 
@@ -394,7 +405,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		if a.TreeDigest != "" {
 			boundDigest, packageDigest = a.TreeDigest, d.Subject.Digest
 		}
-		env, err := e.Signer.Sign(contract.Payload{
+		payload := contract.Payload{
 			DecisionID:     d.DecisionID,
 			Decision:       d.Decision,
 			Environment:    d.Environment,
@@ -416,13 +427,24 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 				TimeoutSeconds:      e.Policy.Runtime.TimeoutSeconds,
 				MaxOutputBytes:      e.Policy.Runtime.MaxOutputBytes,
 			},
-		})
+		}
+		env, err := e.Signer.Sign(payload)
+		var env11 attestation.DSSEEnvelope
+		if err == nil {
+			// The same decision in Decision Contract v1.1: production mode, gate id and key custody are signed with it (E07-R036).
+			gate := e.GateID
+			if gate == "" {
+				gate = UnnamedGateID
+			}
+			env11, err = e.Signer.SignV11(payload, e.Production, gate)
+		}
 		if err != nil {
 			d.Decision = Deny
 			d.RuntimePolicy = nil
 			d.Reasons = append(d.Reasons, Reason{"SKGATE-DECISION-SIGN-FAILED", err.Error()})
 		} else {
 			d.SignedDecision = &env
+			d.SignedDecisionV11 = &env11
 			d.Issuer = e.Signer.Issuer()
 			d.KeyID = e.Signer.KeyID()
 		}

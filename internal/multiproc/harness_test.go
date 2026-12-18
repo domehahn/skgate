@@ -28,6 +28,7 @@ import (
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/testutil"
+	"github.com/domehahn/skgate/internal/testutil/transitstub"
 	"github.com/domehahn/skgate/internal/trustbundle"
 )
 
@@ -182,8 +183,9 @@ type fixture struct {
 	policy  string
 	keyFile string
 	pubHex  string
-	// evalKeyFile is the evaluation-authorizer key a production server needs because the policy carries an evaluation block
-	evalKeyFile string
+	// transit is the loopback OpenBao Transit stand-in holding the decision key (the same key as keyFile, which the store tooling reads) and the
+	// evaluation-authorizer key a production server needs because the policy carries an evaluation block
+	transit *transitstub.Stub
 	// the trust registry (production refuses keys listed in the policy file): a root-signed bundle with the evidence key, the pinned root key
 	bundle, rootKeyFile string
 	decID               string // an ALLOW decision, evaluated once and stored in the database
@@ -272,7 +274,8 @@ type extra struct {
 func (fx *fixture) newProc(t *testing.T, name string, e extra) *proc {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	args := []string{"serve", "--production", "--policy", fx.policy, "--decision-key-file", fx.keyFile, "--evaluation-authorizer-key-file", fx.evalKeyFile, "--addr", addr, "--storage", "postgres", "--dsn", e.storageDSN,
+	// D8: production keys live in OpenBao Transit; the processes reach the test's loopback Transit stub, which holds the same decision key as fx.keyFile
+	args := []string{"serve", "--production", "--policy", fx.policy, "--gate-id", "mp-gate", "--decision-key-transit", fx.transit.URL, "--evaluation-authorizer-key-transit-key", "skgate-evaluation-authorizer", "--addr", addr, "--storage", "postgres", "--dsn", e.storageDSN,
 		"--trust-bundle", fx.bundle, "--trust-root-key-file", fx.rootKeyFile, "--trust-state", filepath.Join(fx.dir, "trust-state-"+name+".json"), "--trust-genesis"}
 	if len(e.anchors) > 0 {
 		args = append(args, "--anchor-file", strings.Join(e.anchors, ","))
@@ -283,7 +286,7 @@ func (fx *fixture) newProc(t *testing.T, name string, e extra) *proc {
 	if e.interval != "" {
 		args = append(args, "--integrity-interval", e.interval)
 	}
-	p := &proc{t: t, fx: fx, name: name, addr: addr, args: args, env: e.env}
+	p := &proc{t: t, fx: fx, name: name, addr: addr, args: args, env: append([]string{"SKGATE_TRANSIT_TOKEN=" + fx.transit.Token}, e.env...)}
 	t.Cleanup(p.kill9)
 	return p
 }
@@ -335,10 +338,15 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	}
 	pb, _ := os.ReadFile(pub)
 	fx.pubHex = strings.TrimSpace(string(pb))
-	fx.evalKeyFile = filepath.Join(dir, "evaluation-authorizer.key")
-	if out, err := exec.Command(skgateBin, "keygen", "--out", fx.evalKeyFile, "--pub-out", filepath.Join(dir, "evaluation-authorizer.pub")).CombinedOutput(); err != nil {
-		t.Fatalf("keygen: %v\n%s", err, out)
+	kb, _ := os.ReadFile(fx.keyFile)
+	seed, err := hex.DecodeString(strings.TrimSpace(string(kb)))
+	if err != nil {
+		t.Fatal(err)
 	}
+	fx.transit = transitstub.New()
+	t.Cleanup(fx.transit.Close)
+	fx.transit.AddKey("skgate-decision", ed25519.PrivateKey(seed))
+	fx.transit.AddKey("skgate-evaluation-authorizer", nil)
 	fx.evidence(t, evPriv, vePriv)
 	return fx
 }
