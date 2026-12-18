@@ -85,7 +85,8 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.evaluator.Now().UTC().Truncate(time.Second)
 	switch {
-	case !found:
+	case !found || !store.TenantApplies(d.Tenant, principalFrom(r).Tenant):
+		// a decision of another tenant is not disclosed to a tenant-bound caller
 		writeErr(w, 404, "SKGATE-DECISION-UNKNOWN", "no such admission decision")
 		return
 	case d.Decision != admission.Allow || d.SignedDecision == nil || d.RuntimePolicy == nil:
@@ -98,8 +99,8 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "SKGATE-POLICY-CHANGED", "the policy changed since the admission decision: re-evaluate the artifact")
 		return
 	}
-	revoked, rerr := s.store.IsRevoked(d.Subject.Digest, d.Environment)
-	quarantined, qerr := s.store.IsQuarantined(d.Subject.Digest, d.Environment)
+	revoked, rerr := s.store.IsRevokedFor(d.Subject.Digest, d.Environment, d.Tenant)
+	quarantined, qerr := s.store.IsQuarantinedFor(d.Subject.Digest, d.Environment, d.Tenant)
 	if rerr != nil || qerr != nil {
 		writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation or quarantine status")
 		return
@@ -227,6 +228,10 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 	// section of the consumption (see store.ConsumeInput.ExtraRevocationIDs): there is no window between this check and the use being spent.
 	var extra []string
 	if a, gerr := s.store.GetAuthorization(r.PathValue("id")); gerr == nil {
+		if !store.TenantApplies(a.Tenant, principalFrom(r).Tenant) {
+			writeErr(w, 404, "SKGATE-AUTHORIZATION-UNKNOWN", "no such execution authorization")
+			return
+		}
 		d, found, derr := s.store.GetDecision(a.DecisionID)
 		if derr != nil {
 			writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", "cannot read the decision behind the authorization")

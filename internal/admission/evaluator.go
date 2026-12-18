@@ -32,6 +32,32 @@ type QuarantineChecker interface {
 	IsQuarantined(digest, env string) (bool, error)
 }
 
+// TenantRevocationChecker is a RevocationChecker that scopes revocations to a tenant (store.TenantApplies). A checker without it answers for every
+// tenant at once, which is fail closed: a revocation of another tenant then also denies.
+type TenantRevocationChecker interface {
+	IsRevokedFor(digest, env, tenant string) (bool, error)
+}
+
+// TenantQuarantineChecker is the tenant-scoped QuarantineChecker (same fail-closed fallback as TenantRevocationChecker).
+type TenantQuarantineChecker interface {
+	IsQuarantinedFor(digest, env, tenant string) (bool, error)
+}
+
+// isRevoked asks the revocation ledger about id (a digest or a key:/evidence:/evaluation:/approval: identifier) for env and tenant.
+func (e Evaluator) isRevoked(id, env, tenant string) (bool, error) {
+	if t, ok := e.Revocations.(TenantRevocationChecker); ok {
+		return t.IsRevokedFor(id, env, tenant)
+	}
+	return e.Revocations.IsRevoked(id, env)
+}
+
+func (e Evaluator) isQuarantined(digest, env, tenant string) (bool, error) {
+	if t, ok := e.Quarantines.(TenantQuarantineChecker); ok {
+		return t.IsQuarantinedFor(digest, env, tenant)
+	}
+	return e.Quarantines.IsQuarantined(digest, env)
+}
+
 type Evaluator struct {
 	Policy      policy.Policy
 	Revocations RevocationChecker
@@ -133,7 +159,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 
 	// Check Revocation Status - FAIL CLOSED if storage/lookup fails
 	if e.Revocations != nil {
-		revoked, err := e.Revocations.IsRevoked(req.Subject.Digest, req.Environment)
+		revoked, err := e.isRevoked(req.Subject.Digest, req.Environment, req.Tenant)
 		if err != nil {
 			deny("SKGATE-REVOCATION-STATE-UNAVAILABLE", fmt.Sprintf("cannot determine revocation status: %v", err))
 		} else if revoked {
@@ -143,7 +169,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 
 	// Check Quarantine Status - FAIL CLOSED if storage/lookup fails
 	if e.Quarantines != nil {
-		quarantined, err := e.Quarantines.IsQuarantined(req.Subject.Digest, req.Environment)
+		quarantined, err := e.isQuarantined(req.Subject.Digest, req.Environment, req.Tenant)
 		if err != nil {
 			deny("SKGATE-QUARANTINE-STATE-UNAVAILABLE", fmt.Sprintf("cannot determine quarantine status: %v", err))
 		} else if quarantined {
@@ -179,7 +205,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			if e.Revocations != nil {
 				for _, r := range []struct{ id, code, what string }{{"key:" + a.SignerKeyID, "SKGATE-EVIDENCE-KEY-REVOKED", "the key that signed the evidence"},
 					{"evidence:" + a.EvidenceDigest, "SKGATE-EVIDENCE-REVOKED", "this evidence"}} {
-					if rv, rerr := e.Revocations.IsRevoked(r.id, req.Environment); rerr != nil {
+					if rv, rerr := e.isRevoked(r.id, req.Environment, req.Tenant); rerr != nil {
 						deny("SKGATE-REVOCATION-STATE-UNAVAILABLE", rerr.Error())
 					} else if rv {
 						deny(r.code, r.what+" has been revoked")
@@ -241,7 +267,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			switch {
 			case derr != nil:
 				deny(code, derr.Error())
-			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment):
+			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment, req.Tenant):
 				deny("SKGATE-EVALUATION-REVOKED", "the verified evaluation or the key that signed it has been revoked")
 			case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter && res.HarnessAdapter != ADPHarnessAdapter &&
 				!(res.HarnessAdapter == StandInHarnessAdapter && slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)):
@@ -501,9 +527,9 @@ func claimsCapability(env attestation.DSSEEnvelope, capability string) bool {
 
 // evaluationRevoked reports a revoked evaluation-verifier key or verified evaluation (ledger identifiers "key:<id>" and "evaluation:<record digest>").
 // A ledger that cannot answer counts as revoked (fail closed).
-func evaluationRevoked(e Evaluator, res EvaluationResult, env string) bool {
+func evaluationRevoked(e Evaluator, res EvaluationResult, env, tenant string) bool {
 	for _, id := range []string{"key:" + res.SignerKeyID, "evaluation:" + res.RecordDigest} {
-		if rv, err := e.Revocations.IsRevoked(id, env); err != nil || rv {
+		if rv, err := e.isRevoked(id, env, tenant); err != nil || rv {
 			return true
 		}
 	}

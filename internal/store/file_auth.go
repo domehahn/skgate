@@ -166,7 +166,7 @@ func (fs *FileStore) ConsumeAuthorization(in ConsumeInput) (ConsumeResult, error
 	}
 	ids := append([]string{a.ArtifactDigest}, in.ExtraRevocationIDs...)
 	for _, r := range revs {
-		if slices.Contains(ids, r.Digest) && (r.Environment == "" || r.Environment == a.Environment) {
+		if slices.Contains(ids, r.Digest) && envApplies(r.Environment, a.Environment) && TenantApplies(r.Tenant, a.Tenant) {
 			return ConsumeResult{}, ErrAuthorizationRevoked
 		}
 	}
@@ -175,7 +175,7 @@ func (fs *FileStore) ConsumeAuthorization(in ConsumeInput) (ConsumeResult, error
 		return ConsumeResult{}, fmt.Errorf("quarantine state unavailable: %w", err)
 	}
 	for _, q := range quars {
-		if slices.Contains(ids, q.Digest) && (q.Environment == "" || q.Environment == a.Environment) {
+		if slices.Contains(ids, q.Digest) && envApplies(q.Environment, a.Environment) && TenantApplies(q.Tenant, a.Tenant) {
 			return ConsumeResult{}, ErrAuthorizationRevoked
 		}
 	}

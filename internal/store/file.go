@@ -137,6 +137,9 @@ func (fs *FileStore) Promote(p Promotion) error {
 	if validDecision.Environment != p.Environment {
 		return fmt.Errorf("decision environment %s mismatch promotion environment %s", validDecision.Environment, p.Environment)
 	}
+	if validDecision.Tenant != p.Tenant {
+		return fmt.Errorf("decision tenant %q mismatch promotion tenant %q", validDecision.Tenant, p.Tenant)
+	}
 	if !validDecision.ExpiresAt.IsZero() && time.Now().After(validDecision.ExpiresAt) {
 		return fmt.Errorf("decision_id %q has expired at %s", p.DecisionID, validDecision.ExpiresAt.Format(time.RFC3339))
 	}
@@ -147,7 +150,7 @@ func (fs *FileStore) Promote(p Promotion) error {
 		return fmt.Errorf("read revocations for promotion check: %w", err)
 	}
 	for _, r := range allRevs {
-		if r.Digest == p.Digest && (r.Environment == "" || r.Environment == p.Environment) {
+		if r.Digest == p.Digest && envApplies(r.Environment, p.Environment) && TenantApplies(r.Tenant, p.Tenant) {
 			return fmt.Errorf("digest %s is revoked in environment %q, promotion denied", p.Digest, p.Environment)
 		}
 	}
@@ -158,7 +161,7 @@ func (fs *FileStore) Promote(p Promotion) error {
 		return fmt.Errorf("read quarantines for promotion check: %w", err)
 	}
 	for _, q := range allQuars {
-		if q.Digest == p.Digest && (q.Environment == "" || q.Environment == p.Environment) {
+		if q.Digest == p.Digest && envApplies(q.Environment, p.Environment) && TenantApplies(q.Tenant, p.Tenant) {
 			return fmt.Errorf("digest %s is quarantined in environment %q, promotion denied", p.Digest, p.Environment)
 		}
 	}
@@ -226,13 +229,17 @@ func (fs *FileStore) GetRevocations(env string) ([]Revocation, error) {
 }
 
 func (fs *FileStore) IsRevoked(digest, env string) (bool, error) {
+	return fs.IsRevokedFor(digest, env, "")
+}
+
+func (fs *FileStore) IsRevokedFor(digest, env, tenant string) (bool, error) {
 	// All revocations, not those filtered to env: a revocation without an environment applies to every environment (as in SQLStore.IsRevoked).
 	revs, err := fs.GetRevocations("")
 	if err != nil {
 		return false, err
 	}
 	for _, r := range revs {
-		if r.Digest == digest && (r.Environment == "" || r.Environment == env) {
+		if r.Digest == digest && envApplies(r.Environment, env) && TenantApplies(r.Tenant, tenant) {
 			return true, nil
 		}
 	}
@@ -274,19 +281,25 @@ func (fs *FileStore) GetQuarantines(env string) ([]Quarantine, error) {
 }
 
 func (fs *FileStore) IsQuarantined(digest, env string) (bool, error) {
+	return fs.IsQuarantinedFor(digest, env, "")
+}
+
+func (fs *FileStore) IsQuarantinedFor(digest, env, tenant string) (bool, error) {
 	quars, err := fs.GetQuarantines("")
 	if err != nil {
 		return false, err
 	}
 	for _, q := range quars {
-		if q.Digest == digest && (q.Environment == "" || q.Environment == env) {
+		if q.Digest == digest && envApplies(q.Environment, env) && TenantApplies(q.Tenant, tenant) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func (fs *FileStore) Unquarantine(id string) error {
+func (fs *FileStore) Unquarantine(id string) error { return fs.UnquarantineFor(id, "") }
+
+func (fs *FileStore) UnquarantineFor(id, tenant string) error {
 	unlock, lerr := fs.lockWrite()
 	if lerr != nil {
 		return lerr
@@ -298,7 +311,7 @@ func (fs *FileStore) Unquarantine(id string) error {
 	}
 	var remaining []Quarantine
 	for _, q := range all {
-		if q.ID != id && q.Digest != id {
+		if (q.ID != id && q.Digest != id) || (tenant != "" && q.Tenant != tenant) {
 			remaining = append(remaining, q)
 		}
 	}

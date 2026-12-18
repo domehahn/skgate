@@ -284,6 +284,7 @@ func runPromote(args []string) error {
 	digest := fs.String("digest", "", "artifact digest (sha256:<hex>)")
 	env := fs.String("env", "", "target environment")
 	reason := fs.String("reason", "", "promotion reason")
+	tenant := fs.String("tenant", "", "tenant of the decision (must equal the tenant the decision was made for)")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN for postgres engine")
@@ -297,7 +298,7 @@ func runPromote(args []string) error {
 	if err != nil {
 		return err
 	}
-	p := store.Promotion{DecisionID: *decisionID, Digest: *digest, Environment: *env, PromotedBy: cliIdentity(), Reason: *reason}
+	p := store.Promotion{DecisionID: *decisionID, Digest: *digest, Environment: *env, Tenant: *tenant, PromotedBy: cliIdentity(), Reason: *reason}
 	if err := st.Promote(p); err != nil {
 		return err
 	}
@@ -310,6 +311,7 @@ func runRevoke(args []string) error {
 	digest := fs.String("digest", "", "artifact digest (sha256:<hex>)")
 	env := fs.String("env", "", "target environment (optional)")
 	reason := fs.String("reason", "", "revocation reason")
+	tenant := fs.String("tenant", "", "revoke for this tenant only (default: every tenant)")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
 	dsn := fs.String("dsn", "", "database DSN for postgres engine")
@@ -323,7 +325,7 @@ func runRevoke(args []string) error {
 	if err != nil {
 		return err
 	}
-	r := store.Revocation{Digest: *digest, Environment: *env, RevokedBy: cliIdentity(), Reason: *reason}
+	r := store.Revocation{Digest: *digest, Environment: *env, Tenant: *tenant, RevokedBy: cliIdentity(), Reason: *reason}
 	if err := st.Revoke(r); err != nil {
 		return err
 	}
@@ -380,6 +382,7 @@ func runQuarantine(args []string) error {
 	digest := fs.String("digest", "", "artifact digest (sha256:<hex>)")
 	env := fs.String("env", "", "target environment (optional)")
 	reason := fs.String("reason", "", "quarantine reason")
+	tenant := fs.String("tenant", "", "quarantine for this tenant only (default: every tenant)")
 	incidentID := fs.String("incident-id", "", "incident ID reference")
 	dd := fs.String("data-dir", "./data", "data directory")
 	storage := fs.String("storage", "file", "storage engine (file, postgres)")
@@ -394,7 +397,7 @@ func runQuarantine(args []string) error {
 	if err != nil {
 		return err
 	}
-	q := store.Quarantine{Digest: *digest, Environment: *env, QuarantinedBy: cliIdentity(), Reason: *reason, IncidentID: *incidentID}
+	q := store.Quarantine{Digest: *digest, Environment: *env, Tenant: *tenant, QuarantinedBy: cliIdentity(), Reason: *reason, IncidentID: *incidentID}
 	if err := st.Quarantine(q); err != nil {
 		return err
 	}

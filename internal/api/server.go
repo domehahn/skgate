@@ -172,6 +172,10 @@ func (s *Server) evaluate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	principal := principalFrom(r)
+	if principal.Tenant != "" && req.Tenant != principal.Tenant {
+		writeErr(w, 403, "SKGATE-TENANT-MISMATCH", "a tenant-bound caller evaluates for its own tenant only: set tenant to the tenant of the token")
+		return
+	}
 	decision := s.evaluator.EvaluateAs(req, principal.Subject)
 	s.total.Add(1)
 	if decision.Decision != admission.Allow {
@@ -212,6 +216,9 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 	now := s.evaluator.Now().UTC().Truncate(time.Second)
 	st := contract.StatusPayload{DecisionID: id, Nonce: nonce, IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(contract.StatusFreshness).Format(time.RFC3339), Status: "unknown"}
 	code := 404
+	if found && !store.TenantApplies(d.Tenant, principalFrom(r).Tenant) {
+		found = false // a decision of another tenant is not disclosed: it is unknown to this caller
+	}
 	if found {
 		st.ArtifactDigest, st.Environment = d.Subject.Digest, d.Environment
 		code = 200
@@ -221,8 +228,8 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 		case !now.Before(d.ExpiresAt):
 			st.Status = "expired"
 		default:
-			revoked, rerr := s.store.IsRevoked(d.Subject.Digest, d.Environment)
-			quarantined, qerr := s.store.IsQuarantined(d.Subject.Digest, d.Environment)
+			revoked, rerr := s.store.IsRevokedFor(d.Subject.Digest, d.Environment, d.Tenant)
+			quarantined, qerr := s.store.IsQuarantinedFor(d.Subject.Digest, d.Environment, d.Tenant)
 			switch {
 			case rerr != nil || qerr != nil:
 				writeErr(w, 503, "SKGATE-REVOCATION-STATE-UNAVAILABLE", "cannot determine revocation or quarantine status")
@@ -254,6 +261,7 @@ type promotionRequest struct {
 	DecisionID  string `json:"decision_id"`
 	Digest      string `json:"digest"`
 	Environment string `json:"environment"`
+	Tenant      string `json:"tenant,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 }
 
@@ -267,12 +275,17 @@ func (s *Server) promote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "SKGATE-PROMOTION-INVALID", "decision_id, digest, and environment are required")
 		return
 	}
-	p := store.Promotion{DecisionID: in.DecisionID, Digest: in.Digest, Environment: in.Environment, Reason: in.Reason, PromotedBy: principalFrom(r).Subject}
+	tenant, ok := scopeTenant(principalFrom(r), in.Tenant)
+	if !ok {
+		writeErr(w, 403, "SKGATE-TENANT-MISMATCH", "a tenant-bound caller promotes for its own tenant only")
+		return
+	}
+	p := store.Promotion{DecisionID: in.DecisionID, Digest: in.Digest, Environment: in.Environment, Tenant: tenant, Reason: in.Reason, PromotedBy: principalFrom(r).Subject}
 	if err := s.store.Promote(p); err != nil {
 		writeErr(w, 500, "SKGATE-PROMOTION-FAILED", err.Error())
 		return
 	}
-	s.logger.Info("audit event", "action", "promote", "digest", p.Digest, "environment", p.Environment, "decision_id", p.DecisionID, "actor", p.PromotedBy)
+	s.logger.Info("audit event", "action", "promote", "digest", p.Digest, "environment", p.Environment, "tenant", p.Tenant, "decision_id", p.DecisionID, "actor", p.PromotedBy)
 	writeJSON(w, 201, p)
 }
 
@@ -283,12 +296,13 @@ func (s *Server) getPromotions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "SKGATE-PROMOTIONS-FAILED", err.Error())
 		return
 	}
-	writeJSON(w, 200, list)
+	writeJSON(w, 200, visible(principalFrom(r), list, func(p store.Promotion) string { return p.Tenant }))
 }
 
 type revocationRequest struct {
 	Digest      string     `json:"digest"`
 	Environment string     `json:"environment,omitempty"`
+	Tenant      string     `json:"tenant,omitempty"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
 	Reason      string     `json:"reason,omitempty"`
 	IncidentID  string     `json:"incident_id,omitempty"`
@@ -304,12 +318,17 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "SKGATE-REVOCATION-INVALID", "digest is required")
 		return
 	}
-	rev := store.Revocation{Digest: in.Digest, Environment: in.Environment, ExpiresAt: in.ExpiresAt, Reason: in.Reason, IncidentID: in.IncidentID, RevokedBy: principalFrom(r).Subject}
+	tenant, ok := scopeTenant(principalFrom(r), in.Tenant)
+	if !ok {
+		writeErr(w, 403, "SKGATE-TENANT-MISMATCH", "a tenant-bound caller revokes for its own tenant only")
+		return
+	}
+	rev := store.Revocation{Digest: in.Digest, Environment: in.Environment, Tenant: tenant, ExpiresAt: in.ExpiresAt, Reason: in.Reason, IncidentID: in.IncidentID, RevokedBy: principalFrom(r).Subject}
 	if err := s.store.Revoke(rev); err != nil {
 		writeErr(w, 500, "SKGATE-REVOCATION-FAILED", err.Error())
 		return
 	}
-	s.logger.Info("audit event", "action", "revoke", "digest", rev.Digest, "environment", rev.Environment, "actor", rev.RevokedBy)
+	s.logger.Info("audit event", "action", "revoke", "digest", rev.Digest, "environment", rev.Environment, "tenant", rev.Tenant, "actor", rev.RevokedBy)
 	writeJSON(w, 201, rev)
 }
 
@@ -320,12 +339,13 @@ func (s *Server) getRevocations(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "SKGATE-REVOCATIONS-FAILED", err.Error())
 		return
 	}
-	writeJSON(w, 200, list)
+	writeJSON(w, 200, visible(principalFrom(r), list, func(v store.Revocation) string { return v.Tenant }))
 }
 
 type quarantineRequest struct {
 	Digest      string `json:"digest"`
 	Environment string `json:"environment,omitempty"`
+	Tenant      string `json:"tenant,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 	IncidentID  string `json:"incident_id,omitempty"`
 }
@@ -340,12 +360,17 @@ func (s *Server) quarantine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "SKGATE-QUARANTINE-INVALID", "digest is required")
 		return
 	}
-	q := store.Quarantine{Digest: in.Digest, Environment: in.Environment, Reason: in.Reason, IncidentID: in.IncidentID, QuarantinedBy: principalFrom(r).Subject}
+	tenant, ok := scopeTenant(principalFrom(r), in.Tenant)
+	if !ok {
+		writeErr(w, 403, "SKGATE-TENANT-MISMATCH", "a tenant-bound caller quarantines for its own tenant only")
+		return
+	}
+	q := store.Quarantine{Digest: in.Digest, Environment: in.Environment, Tenant: tenant, Reason: in.Reason, IncidentID: in.IncidentID, QuarantinedBy: principalFrom(r).Subject}
 	if err := s.store.Quarantine(q); err != nil {
 		writeErr(w, 500, "SKGATE-QUARANTINE-FAILED", err.Error())
 		return
 	}
-	s.logger.Info("audit event", "action", "quarantine", "digest", q.Digest, "environment", q.Environment, "incident_id", q.IncidentID, "actor", q.QuarantinedBy)
+	s.logger.Info("audit event", "action", "quarantine", "digest", q.Digest, "environment", q.Environment, "tenant", q.Tenant, "incident_id", q.IncidentID, "actor", q.QuarantinedBy)
 	writeJSON(w, 201, q)
 }
 
@@ -356,7 +381,7 @@ func (s *Server) getQuarantines(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "SKGATE-QUARANTINES-FAILED", err.Error())
 		return
 	}
-	writeJSON(w, 200, list)
+	writeJSON(w, 200, visible(principalFrom(r), list, func(q store.Quarantine) string { return q.Tenant }))
 }
 
 func (s *Server) unquarantine(w http.ResponseWriter, r *http.Request) {
@@ -365,11 +390,12 @@ func (s *Server) unquarantine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "SKGATE-UNQUARANTINE-INVALID", "id or digest parameter is required")
 		return
 	}
-	if err := s.store.Unquarantine(id); err != nil {
+	// A tenant-bound caller lifts only its own tenant's quarantines, never a global one or another tenant's.
+	if err := s.store.UnquarantineFor(id, principalFrom(r).Tenant); err != nil {
 		writeErr(w, 500, "SKGATE-UNQUARANTINE-FAILED", err.Error())
 		return
 	}
-	s.logger.Info("audit event", "action", "unquarantine", "target", id, "actor", principalFrom(r).Subject)
+	s.logger.Info("audit event", "action", "unquarantine", "target", id, "tenant", principalFrom(r).Tenant, "actor", principalFrom(r).Subject)
 	writeJSON(w, 200, map[string]string{"status": "unquarantined", "target": id})
 }
 
@@ -379,7 +405,7 @@ func (s *Server) getDecisions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "SKGATE-DECISIONS-FAILED", err.Error())
 		return
 	}
-	writeJSON(w, 200, list)
+	writeJSON(w, 200, visible(principalFrom(r), list, func(d admission.Decision) string { return d.Tenant }))
 }
 
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
@@ -422,7 +448,7 @@ func randomHex(n int) string {
 // That invalidates the decision: no new execution authorization, no consume, and `revoked` in every status answer, which skrun polls and aborts on.
 func (s *Server) evidenceRevoked(d admission.Decision) (bool, error) {
 	for _, id := range evidenceRevocationIDs(d) {
-		rv, err := s.store.IsRevoked(id, d.Environment)
+		rv, err := s.store.IsRevokedFor(id, d.Environment, d.Tenant)
 		if err != nil {
 			return false, err
 		}
@@ -450,4 +476,31 @@ func evidenceRevocationIDs(d admission.Decision) []string {
 		ids = append(ids, "evidence:"+d.EvidenceDigest)
 	}
 	return ids
+}
+
+// scopeTenant is the tenant a write by p is scoped to. A caller bound to a tenant always writes for that tenant (requested "" included: it cannot
+// write a global record) and is refused another tenant; an unbound (operator) caller writes for the tenant it asks for, "" meaning every tenant.
+func scopeTenant(p auth.Principal, requested string) (string, bool) {
+	if p.Tenant == "" {
+		return requested, true
+	}
+	if requested != "" && requested != p.Tenant {
+		return "", false
+	}
+	return p.Tenant, true
+}
+
+// visible filters a listing to what p may see: everything for an unbound caller; for a tenant-bound caller, the records of its tenant and the
+// records of no tenant (store.TenantApplies), never those of another tenant.
+func visible[T any](p auth.Principal, list []T, tenantOf func(T) string) []T {
+	if p.Tenant == "" {
+		return list
+	}
+	out := make([]T, 0, len(list))
+	for _, v := range list {
+		if t := tenantOf(v); t == "" || t == p.Tenant {
+			out = append(out, v)
+		}
+	}
+	return out
 }
