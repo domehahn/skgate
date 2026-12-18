@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/pkg/revfeed"
 )
 
 type Promotion struct {
@@ -53,6 +54,9 @@ type BackupData struct {
 	// Authorizations and Consumptions MUST travel with every backup: restoring decisions without the consumption ledger would re-open used authorizations.
 	Authorizations []Authorization `json:"authorizations,omitempty"`
 	Consumptions   []Consumption   `json:"consumptions,omitempty"`
+	// RevocationEvents is the hash-chained revocation ledger behind the signed feed. A backup without it is restored with a fresh ledger seeded
+	// from its records; consumers that followed the old ledger then see a rollback or fork and must be reset deliberately (fail closed).
+	RevocationEvents []revfeed.Event `json:"revocation_events,omitempty"`
 }
 
 type Store interface {
@@ -80,6 +84,10 @@ type Store interface {
 	Unquarantine(id string) error
 	// UnquarantineFor lifts only the quarantines of tenant (by id or digest); tenant "" is Unquarantine.
 	UnquarantineFor(id, tenant string) error
+
+	// RevocationFeed returns up to limit ledger events after sequence since (ErrFeedAhead beyond the head). Revoke, Quarantine and
+	// Unquarantine(For) append to the ledger atomically with the record they change.
+	RevocationFeed(since uint64, limit int) (FeedPage, error)
 
 	Backup() ([]byte, error)
 	Restore(data []byte) error

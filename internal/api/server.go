@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"github.com/domehahn/skgate/internal/auth"
 	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/store"
+	"github.com/domehahn/skgate/pkg/revfeed"
 )
 
 type Server struct {
@@ -94,6 +96,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("POST /api/v1/revocations", s.requireRole(auth.RoleAdmin, http.HandlerFunc(s.revoke)))
 	mux.Handle("GET /api/v1/revocations", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.getRevocations)))
+	// the signed, hash-chained revocation feed for skvault, skwatch, skrun, skpm and ADP (pkg/revfeed verifies it)
+	mux.Handle("GET /api/v1/revocations/feed", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.revocationFeed)))
 
 	mux.Handle("POST /api/v1/quarantines", s.requireRole(auth.RoleSecurityReviewer, http.HandlerFunc(s.quarantine)))
 	mux.Handle("GET /api/v1/quarantines", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.getQuarantines)))
@@ -513,4 +517,63 @@ func visible[T any](p auth.Principal, list []T, tenantOf func(T) string) []T {
 		}
 	}
 	return out
+}
+
+// revocationFeed answers GET /api/v1/revocations/feed?since=N&nonce=X with a DSSE envelope (revfeed.PayloadType) signed by the decision key: the
+// ledger events after N (at most revfeed.MaxPage), the ledger head, the gate id and mode, the caller's nonce and a short validity
+// (revfeed.Freshness). A sequence beyond the head is a 409 (the consumer holds a history this gate does not: never answered as "nothing new").
+// The feed covers every tenant, so a tenant-bound caller is refused: its hash chain cannot be cut per tenant.
+func (s *Server) revocationFeed(w http.ResponseWriter, r *http.Request) {
+	if principalFrom(r).Tenant != "" {
+		writeErr(w, 403, "SKGATE-FEED-TENANT", "the revocation feed covers every tenant: use a principal that is not bound to a tenant")
+		return
+	}
+	q := r.URL.Query()
+	nonce := q.Get("nonce")
+	if len(nonce) < 16 || len(nonce) > 128 {
+		writeErr(w, 400, "SKGATE-FEED-NONCE", "nonce (16-128 characters) is required: the feed answer is bound to it")
+		return
+	}
+	var since uint64
+	if v := q.Get("since"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeErr(w, 400, "SKGATE-FEED-INVALID", "since must be a sequence number")
+			return
+		}
+		since = n
+	}
+	if s.evaluator.Signer == nil {
+		writeErr(w, 503, "SKGATE-NO-DECISION-KEY", "no decision key configured: skgate cannot sign the revocation feed")
+		return
+	}
+	pg, err := s.store.RevocationFeed(since, revfeed.MaxPage)
+	switch {
+	case errors.Is(err, store.ErrFeedAhead):
+		writeErr(w, 409, "SKGATE-FEED-AHEAD", "since is beyond the head of the revocation ledger: the consumer's state is not this gate's history")
+		return
+	case err != nil:
+		writeErr(w, 503, "SKGATE-FEED-UNAVAILABLE", err.Error())
+		return
+	}
+	gate := s.evaluator.GateID
+	if gate == "" {
+		gate = admission.UnnamedGateID
+	}
+	now := s.evaluator.Now().UTC().Truncate(time.Second)
+	events := pg.Events
+	if events == nil {
+		events = []revfeed.Event{}
+	}
+	f := revfeed.Feed{
+		SchemaVersion: revfeed.SchemaVersion, GateID: gate, Production: s.production, Since: since, SinceHash: pg.SinceHash,
+		Through: since + uint64(len(events)), Head: pg.Head, HeadHash: pg.HeadHash, Events: events, Nonce: nonce,
+		IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(revfeed.Freshness).Format(time.RFC3339),
+	}
+	env, err := s.evaluator.Signer.SignPayload(revfeed.PayloadType, f)
+	if err != nil {
+		writeErr(w, 500, "SKGATE-FEED-SIGN-FAILED", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"head": f.Head, "through": f.Through, "signed_feed": env})
 }

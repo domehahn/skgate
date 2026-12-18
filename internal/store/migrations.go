@@ -166,6 +166,23 @@ CREATE INDEX IF NOT EXISTS idx_revocations_digest_tenant ON revocations(digest, 
 CREATE INDEX IF NOT EXISTS idx_quarantines_digest_tenant ON quarantines(digest, environment, tenant);
 `,
 	},
+	{
+		Version: 6,
+		Name:    "revocation_feed_ledger",
+		SQL: `
+CREATE TABLE IF NOT EXISTS revocation_events (
+    seq BIGINT PRIMARY KEY CHECK (seq > 0),
+    action VARCHAR(32) NOT NULL,
+    identifier VARCHAR(512) NOT NULL,
+    environment VARCHAR(64) NOT NULL DEFAULT '',
+    tenant VARCHAR(128) NOT NULL DEFAULT '',
+    record_id VARCHAR(128) NOT NULL,
+    at VARCHAR(64) NOT NULL,
+    prev_hash VARCHAR(80) NOT NULL,
+    hash VARCHAR(80) NOT NULL UNIQUE
+);
+`,
+	},
 }
 
 // Migrate applies the pending migrations. Every migration runs in its own transaction under a PostgreSQL advisory lock, so replicas that start

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/pkg/revfeed"
 )
 
 type FileStore struct {
@@ -24,6 +25,7 @@ type FileStore struct {
 	quarantines string
 	auths       string
 	consumes    string
+	events      string
 	lockPath    string
 }
 
@@ -39,6 +41,7 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 		quarantines: filepath.Join(dataDir, "quarantines.ndjson"),
 		auths:       filepath.Join(dataDir, "authorizations.ndjson"),
 		consumes:    filepath.Join(dataDir, "consumptions.ndjson"),
+		events:      filepath.Join(dataDir, "revocation_events.ndjson"),
 		lockPath:    filepath.Join(dataDir, ".store.lock"),
 	}, nil
 }
@@ -206,6 +209,9 @@ func (fs *FileStore) Revoke(r Revocation) error {
 	if r.RevokedAt.IsZero() {
 		r.RevokedAt = time.Now().UTC()
 	}
+	if err := fs.appendEventsLocked(revokeEvent(r)); err != nil {
+		return err
+	}
 	return appendNDJSON(fs.revocations, r)
 }
 
@@ -257,6 +263,9 @@ func (fs *FileStore) Quarantine(q Quarantine) error {
 	}
 	if q.QuarantinedAt.IsZero() {
 		q.QuarantinedAt = time.Now().UTC()
+	}
+	if err := fs.appendEventsLocked(quarantineEvent(q)); err != nil {
+		return err
 	}
 	return appendNDJSON(fs.quarantines, q)
 }
@@ -310,10 +319,17 @@ func (fs *FileStore) UnquarantineFor(id, tenant string) error {
 		return err
 	}
 	var remaining []Quarantine
+	var lifted []revfeed.Event
+	now := time.Now()
 	for _, q := range all {
 		if (q.ID != id && q.Digest != id) || (tenant != "" && q.Tenant != tenant) {
 			remaining = append(remaining, q)
+		} else {
+			lifted = append(lifted, unquarantineEvent(q, now))
 		}
+	}
+	if err := fs.appendEventsLocked(lifted...); err != nil {
+		return err
 	}
 	return rewriteNDJSON(fs.quarantines, remaining)
 }
@@ -347,15 +363,20 @@ func (fs *FileStore) Backup() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read consumptions for backup: %w", err)
 	}
+	evs, err := readNDJSON[revfeed.Event](fs.events)
+	if err != nil {
+		return nil, fmt.Errorf("read revocation events for backup: %w", err)
+	}
 	backup := BackupData{
-		SchemaVersion:  "1.0.0",
-		ExportedAt:     time.Now().UTC(),
-		Decisions:      decs,
-		Promotions:     proms,
-		Revocations:    revs,
-		Quarantines:    quars,
-		Authorizations: auths,
-		Consumptions:   cons,
+		SchemaVersion:    "1.0.0",
+		ExportedAt:       time.Now().UTC(),
+		Decisions:        decs,
+		Promotions:       proms,
+		Revocations:      revs,
+		Quarantines:      quars,
+		Authorizations:   auths,
+		Consumptions:     cons,
+		RevocationEvents: evs,
 	}
 	return json.MarshalIndent(backup, "", "  ")
 }
@@ -371,6 +392,9 @@ func (fs *FileStore) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &backup); err != nil {
 		return fmt.Errorf("unmarshal backup data: %w", err)
 	}
+	if err := checkChain(backup.RevocationEvents); err != nil {
+		return err // checked before anything is removed: a refused backup leaves the store as it was
+	}
 
 	_ = os.Remove(fs.decisions)
 	_ = os.Remove(fs.promotions)
@@ -378,6 +402,10 @@ func (fs *FileStore) Restore(data []byte) error {
 	_ = os.Remove(fs.quarantines)
 	_ = os.Remove(fs.auths)
 	_ = os.Remove(fs.consumes)
+	_ = os.Remove(fs.events)
+	if err := rewriteNDJSON(fs.events, backup.RevocationEvents); err != nil {
+		return err
+	}
 	for _, a := range backup.Authorizations {
 		if err := appendNDJSON(fs.auths, a); err != nil {
 			return err

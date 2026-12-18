@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/pkg/revfeed"
 )
 
 type SQLStore struct {
@@ -171,6 +172,9 @@ func (s *SQLStore) Revoke(r Revocation) error {
 	if err := lockDigest(tx, r.Digest); err != nil {
 		return err
 	}
+	if err := pgAppendEventsTx(tx, revokeEvent(r)); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`INSERT INTO revocations (id, digest, environment, tenant, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)`, r.ID, r.Digest, r.Environment, r.Tenant, r.RevokedBy, r.RevokedAt.UTC(), r.Reason); err != nil {
 		return err
 	}
@@ -233,6 +237,9 @@ func (s *SQLStore) Quarantine(q Quarantine) error {
 	if err := lockDigest(tx, q.Digest); err != nil {
 		return err
 	}
+	if err := pgAppendEventsTx(tx, quarantineEvent(q)); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`INSERT INTO quarantines (id, digest, environment, tenant, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, q.ID, q.Digest, q.Environment, q.Tenant, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID); err != nil {
 		return err
 	}
@@ -280,8 +287,37 @@ func (s *SQLStore) IsQuarantinedFor(digest, env, tenant string) (bool, error) {
 func (s *SQLStore) Unquarantine(id string) error { return s.UnquarantineFor(id, "") }
 
 func (s *SQLStore) UnquarantineFor(id, tenant string) error {
-	_, err := s.db.Exec("DELETE FROM quarantines WHERE (id = $1 OR digest = $1) AND ($2 = '' OR tenant = $2)", id, tenant)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// lock the ledger first, then read what will be lifted, so the events name exactly the rows deleted in this transaction
+	if _, _, err := pgLedgerHeadTx(tx); err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT id, digest, environment, tenant FROM quarantines WHERE (id = $1 OR digest = $1) AND ($2 = '' OR tenant = $2) ORDER BY quarantined_at ASC, id ASC", id, tenant)
+	if err != nil {
+		return err
+	}
+	var lifted []revfeed.Event
+	now := time.Now()
+	for rows.Next() {
+		var q Quarantine
+		if err := rows.Scan(&q.ID, &q.Digest, &q.Environment, &q.Tenant); err != nil {
+			rows.Close()
+			return err
+		}
+		lifted = append(lifted, unquarantineEvent(q, now))
+	}
+	rows.Close()
+	if err := pgAppendEventsTx(tx, lifted...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM quarantines WHERE (id = $1 OR digest = $1) AND ($2 = '' OR tenant = $2)", id, tenant); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLStore) Backup() ([]byte, error) {
@@ -305,15 +341,20 @@ func (s *SQLStore) Backup() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	evs, err := s.exportEvents()
+	if err != nil {
+		return nil, err
+	}
 	backup := BackupData{
-		SchemaVersion:  "1.0.0",
-		ExportedAt:     time.Now().UTC(),
-		Decisions:      decs,
-		Promotions:     proms,
-		Revocations:    revs,
-		Quarantines:    quars,
-		Authorizations: auths,
-		Consumptions:   cons,
+		RevocationEvents: evs,
+		SchemaVersion:    "1.0.0",
+		ExportedAt:       time.Now().UTC(),
+		Decisions:        decs,
+		Promotions:       proms,
+		Revocations:      revs,
+		Quarantines:      quars,
+		Authorizations:   auths,
+		Consumptions:     cons,
 	}
 	return json.MarshalIndent(backup, "", "  ")
 }
@@ -355,6 +396,9 @@ func (s *SQLStore) Restore(data []byte) error {
 		}
 	}
 	if err := restoreAuthorizations(tx, backup); err != nil {
+		return err
+	}
+	if err := restoreEvents(tx, backup.RevocationEvents); err != nil {
 		return err
 	}
 	return tx.Commit()
