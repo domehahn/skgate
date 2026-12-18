@@ -139,6 +139,10 @@ type Decision struct {
 	EvaluationCheck string `json:"evaluation_check,omitempty"`
 	// EvaluationRecordDigest is the record digest of that verified evaluation, kept for audit.
 	EvaluationRecordDigest string `json:"evaluation_record_digest,omitempty"`
+	// ApprovalDigests are the ApprovalDigest of every signed approval this decision relied on, ApproverKeyIDs the keys that signed them. Revoking
+	// "approval:<digest>" or "key:<id>" later invalidates the decision (status revoked, no execution authorization, no consume).
+	ApprovalDigests []string `json:"approval_digests,omitempty"`
+	ApproverKeyIDs  []string `json:"approver_key_ids,omitempty"`
 	// EvidenceKeyID is the trusted key that signed the evidence the decision rests on: revoking the key (revocation "key:<id>") or the evidence
 	// (revocation "evidence:<digest>") invalidates the decision, its execution authorizations and, through the status answer, runs in flight.
 	EvidenceKeyID string `json:"evidence_key_id,omitempty"`

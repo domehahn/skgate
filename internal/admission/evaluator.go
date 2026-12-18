@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -314,7 +315,10 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		approved := false
 		var attempted []string // approvals that claim to accept the review verdict but do not verify
 		for _, rec := range req.ApprovalRecords {
-			err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, policy.ReviewApprovalCapability, requester, now)
+			err := e.useApproval(&d, rec, req, policy.ReviewApprovalCapability, requester, now)
+			if errors.Is(err, errApprovalRevoked) {
+				deny("SKGATE-APPROVAL-REVOKED", "the presented approval for "+policy.ReviewApprovalCapability+" has been revoked")
+			}
 			if err == nil {
 				approved = true
 				break
@@ -391,9 +395,13 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		if slices.Contains(e.Policy.Capabilities.ApprovalRequired, cap) {
 			approved := false
 			for _, rec := range req.ApprovalRecords {
-				if err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, cap, requester, now); err == nil {
+				err := e.useApproval(&d, rec, req, cap, requester, now)
+				if err == nil {
 					approved = true
 					break
+				}
+				if errors.Is(err, errApprovalRevoked) {
+					deny("SKGATE-APPROVAL-REVOKED", "the presented approval for capability "+cap+" has been revoked")
 				}
 			}
 			if !approved {
@@ -587,4 +595,36 @@ func adpHarnessProductionDenials(ev *policy.EvaluationPolicy, res EvaluationResu
 		out = append(out, Reason{"SKGATE-EVALUATION-RUNNER-NOT-ALLOWED", "the evaluation runner key \"" + res.RunnerKeyID + "\" is not in policy evaluation.runner_keys"})
 	}
 	return out
+}
+
+// useApproval verifies an approval (verifyApproval) and then refuses it when the revocation ledger holds "approval:<ApprovalDigest>" or the
+// "key:<id>" of the approver key that signed it (a ledger that cannot answer refuses it too: fail closed). An approval that is used is recorded in
+// the decision (ApprovalDigests, ApproverKeyIDs), so that a later revocation also invalidates the decision at status, authorization and consume.
+func (e Evaluator) useApproval(d *Decision, rec attestation.DSSEEnvelope, req EvaluationRequest, capability, requester string, now time.Time) error {
+	keyID, err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, capability, requester, now)
+	if err != nil {
+		return err
+	}
+	dig, err := ApprovalDigest(rec)
+	if err != nil {
+		return err
+	}
+	if e.Revocations != nil {
+		for _, id := range []string{ApprovalRevocationPrefix + dig, "key:" + keyID} {
+			rv, rerr := e.isRevoked(id, req.Environment, req.Tenant)
+			if rerr != nil {
+				return fmt.Errorf("%w: revocation state unavailable: %v", errApprovalRevoked, rerr)
+			}
+			if rv {
+				return errApprovalRevoked
+			}
+		}
+	}
+	if !slices.Contains(d.ApprovalDigests, dig) {
+		d.ApprovalDigests = append(d.ApprovalDigests, dig)
+	}
+	if !slices.Contains(d.ApproverKeyIDs, keyID) {
+		d.ApproverKeyIDs = append(d.ApproverKeyIDs, keyID)
+	}
+	return nil
 }

@@ -466,7 +466,8 @@ func (s *Server) evidenceRevokedFlag(d admission.Decision, err *error) bool {
 	return rv || e != nil
 }
 
-// evidenceRevocationIDs are the ledger identifiers whose revocation invalidates a decision: the key that signed its evidence and the evidence itself.
+// evidenceRevocationIDs are the ledger identifiers whose revocation invalidates a decision: the key that signed its evidence, the evidence itself,
+// the verified evaluation it rests on, and every approval it used (approval:<digest>) with the approver key that signed it.
 func evidenceRevocationIDs(d admission.Decision) []string {
 	var ids []string
 	if d.EvidenceKeyID != "" {
@@ -474,6 +475,15 @@ func evidenceRevocationIDs(d admission.Decision) []string {
 	}
 	if d.EvidenceDigest != "" {
 		ids = append(ids, "evidence:"+d.EvidenceDigest)
+	}
+	if d.EvaluationRecordDigest != "" {
+		ids = append(ids, "evaluation:"+d.EvaluationRecordDigest)
+	}
+	for _, a := range d.ApprovalDigests {
+		ids = append(ids, admission.ApprovalRevocationPrefix+a)
+	}
+	for _, k := range d.ApproverKeyIDs {
+		ids = append(ids, "key:"+k)
 	}
 	return ids
 }
