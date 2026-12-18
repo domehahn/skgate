@@ -11,6 +11,7 @@ func TestProductionRefusesStandInEnvironments(t *testing.T) {
 	p, _ := basePolicy(t)
 	p.Signatures.TrustedKeys = nil
 	p.Signatures.TrustBundle = true
+	p = withProductionInvariants(p)
 	if err := p.ValidateProduction(); err != nil {
 		t.Fatalf("baseline production policy: %v", err)
 	}

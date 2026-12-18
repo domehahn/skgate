@@ -357,17 +357,18 @@ func TestOnlyNativeEvaluationsCount(t *testing.T) {
 		t.Fatalf("adp-harness over the agent-driver bridge: %s %v", d.Decision, d.Reasons)
 	}
 	// a scripted evaluation (outside production, where it may count) needs skrun's native evaluation mode
-	e.pol.Environments = append(e.pol.Environments, "staging")
+	e.pol.Environments = append(e.pol.Environments, "dev")
+	e.pol.Assurance.ScriptedEvaluationEnvironments = []string{"dev"} // D7: the only environment where scripted may count
 	for _, bridge := range []string{"skrun-production-envelope", "fake-test", "", "adp-harness-driver"} {
 		req := e.request(e.good(t, func(m map[string]any) { scriptedEvaluation(m); m["isolation_bridge"] = bridge }), evalTree)
-		req.Environment = "staging"
+		req.Environment = "dev"
 		if d := e.evaluate(req, ""); d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-NON-NATIVE") || d.SignedDecision != nil {
 			t.Errorf("scripted, bridge %q: %s %v", bridge, d.Decision, d.Reasons)
 		}
 	}
 	req := e.request(e.good(t, scriptedEvaluation), evalTree)
-	req.Environment = "staging"
+	req.Environment = "dev"
 	if d := e.evaluate(req, ""); d.Decision != Allow {
-		t.Fatalf("scripted, native, staging: %s %v", d.Decision, d.Reasons)
+		t.Fatalf("scripted, native, dev: %s %v", d.Decision, d.Reasons)
 	}
 }

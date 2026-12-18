@@ -12,6 +12,12 @@ func basePolicy(t *testing.T) (Policy, attestation.TrustedKey) {
 	return Policy{SchemaVersion: "1.0.0", Name: "p", Environments: []string{"prod"}, Assurance: AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0"}, Signatures: SignaturePolicy{TrustedKeys: []attestation.TrustedKey{k}}, Risk: RiskPolicy{Maximum: "low"}, Runtime: RuntimePolicy{TimeoutSeconds: 1, MaxOutputBytes: 1}}, k
 }
 
+// withProductionInvariants sets the assurance switches every production policy must carry (ValidateProduction refuses a policy without them).
+func withProductionInvariants(p Policy) Policy {
+	p.Assurance.RequireEvaluation, p.Assurance.RequireComplete, p.Assurance.RequireTreeDigest = true, true, true
+	return p
+}
+
 func TestSignedEvidenceNeedsTrustedKeys(t *testing.T) {
 	p, _ := basePolicy(t)
 	if err := p.Validate(); err != nil {

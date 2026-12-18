@@ -52,18 +52,20 @@ func TestProductionRefusesScriptedOnlyEvaluation(t *testing.T) {
 }
 
 // Outside production a scripted evaluation still counts (documented in docs/EVALUATION_ISSUER.md), and its outcome still decides.
+// D7: outside production a scripted evaluation counts only in the explicitly configured "dev" environment (it used to count in staging too).
 func TestNonProductionStillAcceptsScriptedEvaluation(t *testing.T) {
 	e := newEvalFx(t)
-	e.pol.Environments = append(e.pol.Environments, "staging")
+	e.pol.Environments = append(e.pol.Environments, "dev")
+	e.pol.Assurance.ScriptedEvaluationEnvironments = []string{"dev"}
 	req := e.request(e.good(t, scriptedEvaluation), evalTree)
-	req.Environment = "staging"
+	req.Environment = "dev"
 	if d := e.evaluate(req, ""); d.Decision != Allow || d.EvaluationCheck != EvaluationExecuted {
-		t.Fatalf("scripted in staging: %s %v", d.Decision, d.Reasons)
+		t.Fatalf("scripted in dev: %s %v", d.Decision, d.Reasons)
 	}
 	req = e.request(e.good(t, func(m map[string]any) { scriptedEvaluation(m); m["passed"] = false }), evalTree)
-	req.Environment = "staging"
+	req.Environment = "dev"
 	if d := e.evaluate(req, ""); d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-FAILED") {
-		t.Fatalf("failed scripted in staging: %s %v", d.Decision, d.Reasons)
+		t.Fatalf("failed scripted in dev: %s %v", d.Decision, d.Reasons)
 	}
 }
 
@@ -106,5 +108,40 @@ func TestADPHarnessDoesNotRelaxProductionRequirements(t *testing.T) {
 	req.Evidence.SecurityEvidence = nil
 	if d := e.evaluateProduction(req); d.Decision != Deny {
 		t.Errorf("no signed evidence: %s %v", d.Decision, d.Reasons)
+	}
+}
+
+// D7: a staging gate (and any environment that is not the configured "dev") refuses a scripted evaluation, even a passing one, even when the policy
+// configures dev for scripted. A --production server refuses it in dev as well.
+func TestStagingRefusesScriptedEvaluation(t *testing.T) {
+	e := newEvalFx(t)
+	e.pol.Environments = append(e.pol.Environments, "staging", "dev", "qa")
+	for _, configured := range [][]string{nil, {"dev"}} {
+		e.pol.Assurance.ScriptedEvaluationEnvironments = configured
+		for _, env := range []string{"staging", "qa"} {
+			req := e.request(e.good(t, scriptedEvaluation), evalTree)
+			req.Environment = env
+			if d := e.evaluate(req, ""); d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-SCRIPTED-ONLY") || d.SignedDecision != nil || d.RuntimePolicy != nil {
+				t.Errorf("scripted in %s (dev configured: %v): %s %v", env, configured, d.Decision, d.Reasons)
+			}
+		}
+	}
+	// dev without the explicit configuration refuses too
+	e.pol.Assurance.ScriptedEvaluationEnvironments = nil
+	req := e.request(e.good(t, scriptedEvaluation), evalTree)
+	req.Environment = "dev"
+	if d := e.evaluate(req, ""); d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-SCRIPTED-ONLY") {
+		t.Errorf("scripted in an unconfigured dev: %s %v", d.Decision, d.Reasons)
+	}
+	// configured dev on a --production server: refused
+	e.pol.Assurance.ScriptedEvaluationEnvironments = []string{"dev"}
+	if d := e.evaluateProduction(req); d.Decision != Deny || !hasCode(d, "SKGATE-EVALUATION-SCRIPTED-ONLY") {
+		t.Errorf("scripted in dev on a --production server: %s %v", d.Decision, d.Reasons)
+	}
+	// the productive adp-harness evaluation is unaffected in staging
+	good := e.request(e.good(t, nil), evalTree)
+	good.Environment = "staging"
+	if d := e.evaluate(good, ""); d.Decision != Allow {
+		t.Errorf("adp-harness in staging: %s %v", d.Decision, d.Reasons)
 	}
 }

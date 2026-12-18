@@ -138,9 +138,10 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	_, ek := testutil.Key(t, "ev-1")
+	_, vk := testutil.KeyFor(t, "ve-1", attestation.PurposeEvaluationVerifier) // production requires require_evaluation, which needs a verifier key
 	p := policy.Policy{
 		SchemaVersion: "1.0.0", Name: "p", Environments: []string{"production"},
-		Assurance:  policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true},
+		Assurance:  policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true, RequireEvaluation: true, RequireTreeDigest: true},
 		Signatures: policy.SignaturePolicy{TrustBundle: true},
 		Risk:       policy.RiskPolicy{Maximum: "low"},
 		Runtime:    policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
@@ -164,7 +165,7 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	}
 	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
 	benv, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-		TrustedKeys: []attestation.TrustedKey{ek}})
+		TrustedKeys: []attestation.TrustedKey{ek, vk}})
 	if err != nil {
 		t.Fatal(err)
 	}

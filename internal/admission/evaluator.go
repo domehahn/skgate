@@ -210,7 +210,8 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		case !a.Signed:
 			deny("SKGATE-EVALUATION-UNBOUND", "a verified evaluation counts only together with valid signed evidence that carries the tree digest")
 		default:
-			// Production (skgate serve --production, or an environment named production/prod) never admits on a purely scripted evaluation.
+			// Production (skgate serve --production, or an environment named production/prod) never admits on a purely scripted evaluation, and
+			// outside production only the explicitly configured "dev" environment does (D7).
 			productionGate := e.Production || policy.IsProductionEnvironment(req.Environment)
 			res, code, derr := DeriveEvaluation(e.Verifier, *req.Evidence.VerifiedEvaluation, e.Policy, req.Subject.Digest, a.TreeDigest, a.SubjectName, req.Environment, req.Tenant, now)
 			// a mismatch between the evidence and the record is a denial of its own; the verdict the record derives is still reported next to it
@@ -238,9 +239,11 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			case derr == nil && res.HarnessAdapter == ADPHarnessAdapter && res.ModelMode != ProviderModelMode:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-PROVIDER-MODEL-REQUIRED", "an adp-harness evaluation counts only with a real provider model (model_mode \"provider\"), it says \""+res.ModelMode+"\"")
-			case derr == nil && res.HarnessAdapter == ScriptedHarnessAdapter && productionGate:
+			case derr == nil && res.HarnessAdapter == ScriptedHarnessAdapter && (productionGate || !e.Policy.AcceptsScriptedEvaluation(req.Environment)):
+				// Decision D7: a scripted (model-less) evaluation is admission evidence only in the explicitly configured "dev" environment of a
+				// non-production server. Staging and every other environment need the ADP agent harness with a real model.
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
-				deny("SKGATE-EVALUATION-SCRIPTED-ONLY", "the evaluation is purely scripted (harness adapter skeval-scripted): a production admission needs an evaluation by the ADP agent harness with a real model (adp-harness, model_mode provider)")
+				deny("SKGATE-EVALUATION-SCRIPTED-ONLY", "the evaluation is purely scripted (harness adapter skeval-scripted): it counts only in the explicitly configured \"dev\" environment (policy assurance.scripted_evaluation_environments, never in production); environment \""+req.Environment+"\" needs an evaluation by the ADP agent harness with a real model (adp-harness, model_mode provider)")
 			case derr == nil && res.HarnessAdapter == ADPHarnessAdapter && res.Bridge != ADPHarnessBridge:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-NON-NATIVE", "an adp-harness evaluation must name the bridge "+ADPHarnessBridge+", it names "+res.Bridge)
