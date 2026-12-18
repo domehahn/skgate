@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -32,6 +33,32 @@ type QuarantineChecker interface {
 	IsQuarantined(digest, env string) (bool, error)
 }
 
+// TenantRevocationChecker is a RevocationChecker that scopes revocations to a tenant (store.TenantApplies). A checker without it answers for every
+// tenant at once, which is fail closed: a revocation of another tenant then also denies.
+type TenantRevocationChecker interface {
+	IsRevokedFor(digest, env, tenant string) (bool, error)
+}
+
+// TenantQuarantineChecker is the tenant-scoped QuarantineChecker (same fail-closed fallback as TenantRevocationChecker).
+type TenantQuarantineChecker interface {
+	IsQuarantinedFor(digest, env, tenant string) (bool, error)
+}
+
+// isRevoked asks the revocation ledger about id (a digest or a key:/evidence:/evaluation:/approval: identifier) for env and tenant.
+func (e Evaluator) isRevoked(id, env, tenant string) (bool, error) {
+	if t, ok := e.Revocations.(TenantRevocationChecker); ok {
+		return t.IsRevokedFor(id, env, tenant)
+	}
+	return e.Revocations.IsRevoked(id, env)
+}
+
+func (e Evaluator) isQuarantined(digest, env, tenant string) (bool, error) {
+	if t, ok := e.Quarantines.(TenantQuarantineChecker); ok {
+		return t.IsQuarantinedFor(digest, env, tenant)
+	}
+	return e.Quarantines.IsQuarantined(digest, env)
+}
+
 type Evaluator struct {
 	Policy      policy.Policy
 	Revocations RevocationChecker
@@ -44,7 +71,12 @@ type Evaluator struct {
 	Production bool
 	// DecisionTTL bounds the validity of a decision (default 24h); it never outlives the signed evidence it rests on.
 	DecisionTTL time.Duration
+	// GateID is the configured identity of this gate (skgate --gate-id). It is signed, with Production, into the Decision Contract v1.1 envelope.
+	GateID string
 }
+
+// UnnamedGateID is the gate id of a non-production gate that was given none.
+const UnnamedGateID = "unnamed-nonproduction-gate"
 
 const inTotoPayloadType = "application/vnd.in-toto+json"
 
@@ -68,6 +100,12 @@ func (e Evaluator) WithQuarantines(qc QuarantineChecker) Evaluator {
 
 func (e Evaluator) WithSigner(s *contract.Signer) Evaluator {
 	e.Signer = s
+	return e
+}
+
+// WithGateID sets the gate identity signed into v1.1 decisions.
+func (e Evaluator) WithGateID(id string) Evaluator {
+	e.GateID = id
 	return e
 }
 
@@ -122,7 +160,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 
 	// Check Revocation Status - FAIL CLOSED if storage/lookup fails
 	if e.Revocations != nil {
-		revoked, err := e.Revocations.IsRevoked(req.Subject.Digest, req.Environment)
+		revoked, err := e.isRevoked(req.Subject.Digest, req.Environment, req.Tenant)
 		if err != nil {
 			deny("SKGATE-REVOCATION-STATE-UNAVAILABLE", fmt.Sprintf("cannot determine revocation status: %v", err))
 		} else if revoked {
@@ -132,7 +170,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 
 	// Check Quarantine Status - FAIL CLOSED if storage/lookup fails
 	if e.Quarantines != nil {
-		quarantined, err := e.Quarantines.IsQuarantined(req.Subject.Digest, req.Environment)
+		quarantined, err := e.isQuarantined(req.Subject.Digest, req.Environment, req.Tenant)
 		if err != nil {
 			deny("SKGATE-QUARANTINE-STATE-UNAVAILABLE", fmt.Sprintf("cannot determine quarantine status: %v", err))
 		} else if quarantined {
@@ -168,7 +206,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			if e.Revocations != nil {
 				for _, r := range []struct{ id, code, what string }{{"key:" + a.SignerKeyID, "SKGATE-EVIDENCE-KEY-REVOKED", "the key that signed the evidence"},
 					{"evidence:" + a.EvidenceDigest, "SKGATE-EVIDENCE-REVOKED", "this evidence"}} {
-					if rv, rerr := e.Revocations.IsRevoked(r.id, req.Environment); rerr != nil {
+					if rv, rerr := e.isRevoked(r.id, req.Environment, req.Tenant); rerr != nil {
 						deny("SKGATE-REVOCATION-STATE-UNAVAILABLE", rerr.Error())
 					} else if rv {
 						deny(r.code, r.what+" has been revoked")
@@ -210,7 +248,8 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		case !a.Signed:
 			deny("SKGATE-EVALUATION-UNBOUND", "a verified evaluation counts only together with valid signed evidence that carries the tree digest")
 		default:
-			// Production (skgate serve --production, or an environment named production/prod) never admits on a purely scripted evaluation.
+			// Production (skgate serve --production, or an environment named production/prod) never admits on a purely scripted evaluation, and
+			// outside production only the explicitly configured "dev" environment does (D7).
 			productionGate := e.Production || policy.IsProductionEnvironment(req.Environment)
 			res, code, derr := DeriveEvaluation(e.Verifier, *req.Evidence.VerifiedEvaluation, e.Policy, req.Subject.Digest, a.TreeDigest, a.SubjectName, req.Environment, req.Tenant, now)
 			// a mismatch between the evidence and the record is a denial of its own; the verdict the record derives is still reported next to it
@@ -229,7 +268,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			switch {
 			case derr != nil:
 				deny(code, derr.Error())
-			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment):
+			case derr == nil && e.Revocations != nil && evaluationRevoked(e, res, req.Environment, req.Tenant):
 				deny("SKGATE-EVALUATION-REVOKED", "the verified evaluation or the key that signed it has been revoked")
 			case derr == nil && res.HarnessAdapter != ScriptedHarnessAdapter && res.HarnessAdapter != ADPHarnessAdapter &&
 				!(res.HarnessAdapter == StandInHarnessAdapter && slices.Contains(e.Policy.Assurance.StandInEnvironments, req.Environment)):
@@ -238,9 +277,11 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			case derr == nil && res.HarnessAdapter == ADPHarnessAdapter && res.ModelMode != ProviderModelMode:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-PROVIDER-MODEL-REQUIRED", "an adp-harness evaluation counts only with a real provider model (model_mode \"provider\"), it says \""+res.ModelMode+"\"")
-			case derr == nil && res.HarnessAdapter == ScriptedHarnessAdapter && productionGate:
+			case derr == nil && res.HarnessAdapter == ScriptedHarnessAdapter && (productionGate || !e.Policy.AcceptsScriptedEvaluation(req.Environment)):
+				// Decision D7: a scripted (model-less) evaluation is admission evidence only in the explicitly configured "dev" environment of a
+				// non-production server. Staging and every other environment need the ADP agent harness with a real model.
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
-				deny("SKGATE-EVALUATION-SCRIPTED-ONLY", "the evaluation is purely scripted (harness adapter skeval-scripted): a production admission needs an evaluation by the ADP agent harness with a real model (adp-harness, model_mode provider)")
+				deny("SKGATE-EVALUATION-SCRIPTED-ONLY", "the evaluation is purely scripted (harness adapter skeval-scripted): it counts only in the explicitly configured \"dev\" environment (policy assurance.scripted_evaluation_environments, never in production); environment \""+req.Environment+"\" needs an evaluation by the ADP agent harness with a real model (adp-harness, model_mode provider)")
 			case derr == nil && res.HarnessAdapter == ADPHarnessAdapter && res.Bridge != ADPHarnessBridge:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 				deny("SKGATE-EVALUATION-NON-NATIVE", "an adp-harness evaluation must name the bridge "+ADPHarnessBridge+", it names "+res.Bridge)
@@ -274,7 +315,10 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		approved := false
 		var attempted []string // approvals that claim to accept the review verdict but do not verify
 		for _, rec := range req.ApprovalRecords {
-			err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, policy.ReviewApprovalCapability, requester, now)
+			err := e.useApproval(&d, rec, req, policy.ReviewApprovalCapability, requester, now)
+			if errors.Is(err, errApprovalRevoked) {
+				deny("SKGATE-APPROVAL-REVOKED", "the presented approval for "+policy.ReviewApprovalCapability+" has been revoked")
+			}
 			if err == nil {
 				approved = true
 				break
@@ -351,9 +395,13 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		if slices.Contains(e.Policy.Capabilities.ApprovalRequired, cap) {
 			approved := false
 			for _, rec := range req.ApprovalRecords {
-				if err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, cap, requester, now); err == nil {
+				err := e.useApproval(&d, rec, req, cap, requester, now)
+				if err == nil {
 					approved = true
 					break
+				}
+				if errors.Is(err, errApprovalRevoked) {
+					deny("SKGATE-APPROVAL-REVOKED", "the presented approval for capability "+cap+" has been revoked")
 				}
 			}
 			if !approved {
@@ -391,7 +439,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 		if a.TreeDigest != "" {
 			boundDigest, packageDigest = a.TreeDigest, d.Subject.Digest
 		}
-		env, err := e.Signer.Sign(contract.Payload{
+		payload := contract.Payload{
 			DecisionID:     d.DecisionID,
 			Decision:       d.Decision,
 			Environment:    d.Environment,
@@ -413,13 +461,24 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 				TimeoutSeconds:      e.Policy.Runtime.TimeoutSeconds,
 				MaxOutputBytes:      e.Policy.Runtime.MaxOutputBytes,
 			},
-		})
+		}
+		env, err := e.Signer.Sign(payload)
+		var env11 attestation.DSSEEnvelope
+		if err == nil {
+			// The same decision in Decision Contract v1.1: production mode, gate id and key custody are signed with it (E07-R036).
+			gate := e.GateID
+			if gate == "" {
+				gate = UnnamedGateID
+			}
+			env11, err = e.Signer.SignV11(payload, e.Production, gate)
+		}
 		if err != nil {
 			d.Decision = Deny
 			d.RuntimePolicy = nil
 			d.Reasons = append(d.Reasons, Reason{"SKGATE-DECISION-SIGN-FAILED", err.Error()})
 		} else {
 			d.SignedDecision = &env
+			d.SignedDecisionV11 = &env11
 			d.Issuer = e.Signer.Issuer()
 			d.KeyID = e.Signer.KeyID()
 		}
@@ -476,9 +535,9 @@ func claimsCapability(env attestation.DSSEEnvelope, capability string) bool {
 
 // evaluationRevoked reports a revoked evaluation-verifier key or verified evaluation (ledger identifiers "key:<id>" and "evaluation:<record digest>").
 // A ledger that cannot answer counts as revoked (fail closed).
-func evaluationRevoked(e Evaluator, res EvaluationResult, env string) bool {
+func evaluationRevoked(e Evaluator, res EvaluationResult, env, tenant string) bool {
 	for _, id := range []string{"key:" + res.SignerKeyID, "evaluation:" + res.RecordDigest} {
-		if rv, err := e.Revocations.IsRevoked(id, env); err != nil || rv {
+		if rv, err := e.isRevoked(id, env, tenant); err != nil || rv {
 			return true
 		}
 	}
@@ -536,4 +595,36 @@ func adpHarnessProductionDenials(ev *policy.EvaluationPolicy, res EvaluationResu
 		out = append(out, Reason{"SKGATE-EVALUATION-RUNNER-NOT-ALLOWED", "the evaluation runner key \"" + res.RunnerKeyID + "\" is not in policy evaluation.runner_keys"})
 	}
 	return out
+}
+
+// useApproval verifies an approval (verifyApproval) and then refuses it when the revocation ledger holds "approval:<ApprovalDigest>" or the
+// "key:<id>" of the approver key that signed it (a ledger that cannot answer refuses it too: fail closed). An approval that is used is recorded in
+// the decision (ApprovalDigests, ApproverKeyIDs), so that a later revocation also invalidates the decision at status, authorization and consume.
+func (e Evaluator) useApproval(d *Decision, rec attestation.DSSEEnvelope, req EvaluationRequest, capability, requester string, now time.Time) error {
+	keyID, err := verifyApproval(e.Verifier, rec, e.Policy, d.PolicyDigest, req.Subject.Digest, req.Environment, req.Tenant, capability, requester, now)
+	if err != nil {
+		return err
+	}
+	dig, err := ApprovalDigest(rec)
+	if err != nil {
+		return err
+	}
+	if e.Revocations != nil {
+		for _, id := range []string{ApprovalRevocationPrefix + dig, "key:" + keyID} {
+			rv, rerr := e.isRevoked(id, req.Environment, req.Tenant)
+			if rerr != nil {
+				return fmt.Errorf("%w: revocation state unavailable: %v", errApprovalRevoked, rerr)
+			}
+			if rv {
+				return errApprovalRevoked
+			}
+		}
+	}
+	if !slices.Contains(d.ApprovalDigests, dig) {
+		d.ApprovalDigests = append(d.ApprovalDigests, dig)
+	}
+	if !slices.Contains(d.ApproverKeyIDs, keyID) {
+		d.ApproverKeyIDs = append(d.ApproverKeyIDs, keyID)
+	}
+	return nil
 }

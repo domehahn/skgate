@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/pkg/revfeed"
 )
 
 type SQLStore struct {
@@ -98,11 +99,14 @@ func (s *SQLStore) Promote(p Promotion) error {
 	if d.Environment != p.Environment {
 		return fmt.Errorf("decision environment %s mismatch promotion environment %s", d.Environment, p.Environment)
 	}
+	if d.Tenant != p.Tenant {
+		return fmt.Errorf("decision tenant %q mismatch promotion tenant %q", d.Tenant, p.Tenant)
+	}
 	if !d.ExpiresAt.IsZero() && time.Now().After(d.ExpiresAt) {
 		return fmt.Errorf("decision_id %q has expired at %s", p.DecisionID, d.ExpiresAt.Format(time.RFC3339))
 	}
 
-	revoked, err := s.IsRevoked(p.Digest, p.Environment)
+	revoked, err := s.IsRevokedFor(p.Digest, p.Environment, p.Tenant)
 	if err != nil {
 		return fmt.Errorf("check revocation for promotion: %w", err)
 	}
@@ -110,7 +114,7 @@ func (s *SQLStore) Promote(p Promotion) error {
 		return fmt.Errorf("digest %s is revoked in environment %q, promotion denied", p.Digest, p.Environment)
 	}
 
-	quarantined, err := s.IsQuarantined(p.Digest, p.Environment)
+	quarantined, err := s.IsQuarantinedFor(p.Digest, p.Environment, p.Tenant)
 	if err != nil {
 		return fmt.Errorf("check quarantine for promotion: %w", err)
 	}
@@ -124,8 +128,8 @@ func (s *SQLStore) Promote(p Promotion) error {
 	if p.PromotedAt.IsZero() {
 		p.PromotedAt = time.Now().UTC()
 	}
-	query := `INSERT INTO promotions (id, decision_id, digest, environment, promoted_by, promoted_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)`
-	_, err = s.db.Exec(query, p.ID, p.DecisionID, p.Digest, p.Environment, p.PromotedBy, p.PromotedAt.UTC(), p.Reason)
+	query := `INSERT INTO promotions (id, decision_id, digest, environment, tenant, promoted_by, promoted_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
+	_, err = s.db.Exec(query, p.ID, p.DecisionID, p.Digest, p.Environment, p.Tenant, p.PromotedBy, p.PromotedAt.UTC(), p.Reason)
 	return err
 }
 
@@ -133,9 +137,9 @@ func (s *SQLStore) GetPromotions(env string) ([]Promotion, error) {
 	var rows *sql.Rows
 	var err error
 	if env == "" {
-		rows, err = s.db.Query("SELECT id, COALESCE(decision_id, ''), digest, environment, promoted_by, promoted_at, COALESCE(reason, '') FROM promotions ORDER BY promoted_at ASC")
+		rows, err = s.db.Query("SELECT id, COALESCE(decision_id, ''), digest, environment, tenant, promoted_by, promoted_at, COALESCE(reason, '') FROM promotions ORDER BY promoted_at ASC")
 	} else {
-		rows, err = s.db.Query("SELECT id, COALESCE(decision_id, ''), digest, environment, promoted_by, promoted_at, COALESCE(reason, '') FROM promotions WHERE environment = $1 ORDER BY promoted_at ASC", env)
+		rows, err = s.db.Query("SELECT id, COALESCE(decision_id, ''), digest, environment, tenant, promoted_by, promoted_at, COALESCE(reason, '') FROM promotions WHERE environment = $1 ORDER BY promoted_at ASC", env)
 	}
 	if err != nil {
 		return nil, err
@@ -145,7 +149,7 @@ func (s *SQLStore) GetPromotions(env string) ([]Promotion, error) {
 	var list []Promotion
 	for rows.Next() {
 		var p Promotion
-		if err := rows.Scan(&p.ID, &p.DecisionID, &p.Digest, &p.Environment, &p.PromotedBy, &p.PromotedAt, &p.Reason); err != nil {
+		if err := rows.Scan(&p.ID, &p.DecisionID, &p.Digest, &p.Environment, &p.Tenant, &p.PromotedBy, &p.PromotedAt, &p.Reason); err != nil {
 			return nil, err
 		}
 		list = append(list, p)
@@ -168,7 +172,10 @@ func (s *SQLStore) Revoke(r Revocation) error {
 	if err := lockDigest(tx, r.Digest); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO revocations (id, digest, environment, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6)`, r.ID, r.Digest, r.Environment, r.RevokedBy, r.RevokedAt.UTC(), r.Reason); err != nil {
+	if err := pgAppendEventsTx(tx, revokeEvent(r)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO revocations (id, digest, environment, tenant, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)`, r.ID, r.Digest, r.Environment, r.Tenant, r.RevokedBy, r.RevokedAt.UTC(), r.Reason); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -178,9 +185,9 @@ func (s *SQLStore) GetRevocations(env string) ([]Revocation, error) {
 	var rows *sql.Rows
 	var err error
 	if env == "" {
-		rows, err = s.db.Query("SELECT id, digest, environment, revoked_by, revoked_at, COALESCE(reason, '') FROM revocations ORDER BY revoked_at ASC")
+		rows, err = s.db.Query("SELECT id, digest, environment, tenant, revoked_by, revoked_at, COALESCE(reason, '') FROM revocations ORDER BY revoked_at ASC")
 	} else {
-		rows, err = s.db.Query("SELECT id, digest, environment, revoked_by, revoked_at, COALESCE(reason, '') FROM revocations WHERE environment = $1 ORDER BY revoked_at ASC", env)
+		rows, err = s.db.Query("SELECT id, digest, environment, tenant, revoked_by, revoked_at, COALESCE(reason, '') FROM revocations WHERE environment = $1 ORDER BY revoked_at ASC", env)
 	}
 	if err != nil {
 		return nil, err
@@ -190,7 +197,7 @@ func (s *SQLStore) GetRevocations(env string) ([]Revocation, error) {
 	var list []Revocation
 	for rows.Next() {
 		var r Revocation
-		if err := rows.Scan(&r.ID, &r.Digest, &r.Environment, &r.RevokedBy, &r.RevokedAt, &r.Reason); err != nil {
+		if err := rows.Scan(&r.ID, &r.Digest, &r.Environment, &r.Tenant, &r.RevokedBy, &r.RevokedAt, &r.Reason); err != nil {
 			return nil, err
 		}
 		list = append(list, r)
@@ -198,10 +205,17 @@ func (s *SQLStore) GetRevocations(env string) ([]Revocation, error) {
 	return list, rows.Err()
 }
 
+// tenantClause is TenantApplies in SQL; the tenant asked about is bound as $3.
+const tenantClause = `(tenant = '' OR $3 = '' OR tenant = $3)`
+
 func (s *SQLStore) IsRevoked(digest, env string) (bool, error) {
+	return s.IsRevokedFor(digest, env, "")
+}
+
+func (s *SQLStore) IsRevokedFor(digest, env, tenant string) (bool, error) {
 	var count int
-	query := `SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2)`
-	err := s.db.QueryRow(query, digest, env).Scan(&count)
+	query := `SELECT COUNT(*) FROM revocations WHERE digest = $1 AND (environment = '' OR environment = $2) AND ` + tenantClause
+	err := s.db.QueryRow(query, digest, env, tenant).Scan(&count)
 	if err != nil {
 		return false, err
 	}
@@ -223,7 +237,10 @@ func (s *SQLStore) Quarantine(q Quarantine) error {
 	if err := lockDigest(tx, q.Digest); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO quarantines (id, digest, environment, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7)`, q.ID, q.Digest, q.Environment, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID); err != nil {
+	if err := pgAppendEventsTx(tx, quarantineEvent(q)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO quarantines (id, digest, environment, tenant, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, q.ID, q.Digest, q.Environment, q.Tenant, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -233,9 +250,9 @@ func (s *SQLStore) GetQuarantines(env string) ([]Quarantine, error) {
 	var rows *sql.Rows
 	var err error
 	if env == "" {
-		rows, err = s.db.Query("SELECT id, digest, environment, quarantined_by, quarantined_at, COALESCE(reason, ''), COALESCE(incident_id, '') FROM quarantines ORDER BY quarantined_at ASC")
+		rows, err = s.db.Query("SELECT id, digest, environment, tenant, quarantined_by, quarantined_at, COALESCE(reason, ''), COALESCE(incident_id, '') FROM quarantines ORDER BY quarantined_at ASC")
 	} else {
-		rows, err = s.db.Query("SELECT id, digest, environment, quarantined_by, quarantined_at, COALESCE(reason, ''), COALESCE(incident_id, '') FROM quarantines WHERE environment = '' OR environment = $1 ORDER BY quarantined_at ASC", env)
+		rows, err = s.db.Query("SELECT id, digest, environment, tenant, quarantined_by, quarantined_at, COALESCE(reason, ''), COALESCE(incident_id, '') FROM quarantines WHERE environment = '' OR environment = $1 ORDER BY quarantined_at ASC", env)
 	}
 	if err != nil {
 		return nil, err
@@ -245,7 +262,7 @@ func (s *SQLStore) GetQuarantines(env string) ([]Quarantine, error) {
 	var list []Quarantine
 	for rows.Next() {
 		var q Quarantine
-		if err := rows.Scan(&q.ID, &q.Digest, &q.Environment, &q.QuarantinedBy, &q.QuarantinedAt, &q.Reason, &q.IncidentID); err != nil {
+		if err := rows.Scan(&q.ID, &q.Digest, &q.Environment, &q.Tenant, &q.QuarantinedBy, &q.QuarantinedAt, &q.Reason, &q.IncidentID); err != nil {
 			return nil, err
 		}
 		list = append(list, q)
@@ -254,18 +271,53 @@ func (s *SQLStore) GetQuarantines(env string) ([]Quarantine, error) {
 }
 
 func (s *SQLStore) IsQuarantined(digest, env string) (bool, error) {
+	return s.IsQuarantinedFor(digest, env, "")
+}
+
+func (s *SQLStore) IsQuarantinedFor(digest, env, tenant string) (bool, error) {
 	var count int
-	query := `SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2)`
-	err := s.db.QueryRow(query, digest, env).Scan(&count)
+	query := `SELECT COUNT(*) FROM quarantines WHERE digest = $1 AND (environment = '' OR environment = $2) AND ` + tenantClause
+	err := s.db.QueryRow(query, digest, env, tenant).Scan(&count)
 	if err != nil {
 		return false, err
 	}
 	return count > 0, nil
 }
 
-func (s *SQLStore) Unquarantine(id string) error {
-	_, err := s.db.Exec("DELETE FROM quarantines WHERE id = $1 OR digest = $1", id)
-	return err
+func (s *SQLStore) Unquarantine(id string) error { return s.UnquarantineFor(id, "") }
+
+func (s *SQLStore) UnquarantineFor(id, tenant string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// lock the ledger first, then read what will be lifted, so the events name exactly the rows deleted in this transaction
+	if _, _, err := pgLedgerHeadTx(tx); err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT id, digest, environment, tenant FROM quarantines WHERE (id = $1 OR digest = $1) AND ($2 = '' OR tenant = $2) ORDER BY quarantined_at ASC, id ASC", id, tenant)
+	if err != nil {
+		return err
+	}
+	var lifted []revfeed.Event
+	now := time.Now()
+	for rows.Next() {
+		var q Quarantine
+		if err := rows.Scan(&q.ID, &q.Digest, &q.Environment, &q.Tenant); err != nil {
+			rows.Close()
+			return err
+		}
+		lifted = append(lifted, unquarantineEvent(q, now))
+	}
+	rows.Close()
+	if err := pgAppendEventsTx(tx, lifted...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM quarantines WHERE (id = $1 OR digest = $1) AND ($2 = '' OR tenant = $2)", id, tenant); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLStore) Backup() ([]byte, error) {
@@ -289,15 +341,20 @@ func (s *SQLStore) Backup() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	evs, err := s.exportEvents()
+	if err != nil {
+		return nil, err
+	}
 	backup := BackupData{
-		SchemaVersion:  "1.0.0",
-		ExportedAt:     time.Now().UTC(),
-		Decisions:      decs,
-		Promotions:     proms,
-		Revocations:    revs,
-		Quarantines:    quars,
-		Authorizations: auths,
-		Consumptions:   cons,
+		RevocationEvents: evs,
+		SchemaVersion:    "1.0.0",
+		ExportedAt:       time.Now().UTC(),
+		Decisions:        decs,
+		Promotions:       proms,
+		Revocations:      revs,
+		Quarantines:      quars,
+		Authorizations:   auths,
+		Consumptions:     cons,
 	}
 	return json.MarshalIndent(backup, "", "  ")
 }
@@ -324,21 +381,24 @@ func (s *SQLStore) Restore(data []byte) error {
 		}
 	}
 	for _, p := range backup.Promotions {
-		if _, err := tx.Exec("INSERT INTO promotions (id, decision_id, digest, environment, promoted_by, promoted_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)", p.ID, p.DecisionID, p.Digest, p.Environment, p.PromotedBy, p.PromotedAt.UTC(), p.Reason); err != nil {
+		if _, err := tx.Exec("INSERT INTO promotions (id, decision_id, digest, environment, tenant, promoted_by, promoted_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", p.ID, p.DecisionID, p.Digest, p.Environment, p.Tenant, p.PromotedBy, p.PromotedAt.UTC(), p.Reason); err != nil {
 			return err
 		}
 	}
 	for _, r := range backup.Revocations {
-		if _, err := tx.Exec("INSERT INTO revocations (id, digest, environment, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6)", r.ID, r.Digest, r.Environment, r.RevokedBy, r.RevokedAt.UTC(), r.Reason); err != nil {
+		if _, err := tx.Exec("INSERT INTO revocations (id, digest, environment, tenant, revoked_by, revoked_at, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)", r.ID, r.Digest, r.Environment, r.Tenant, r.RevokedBy, r.RevokedAt.UTC(), r.Reason); err != nil {
 			return err
 		}
 	}
 	for _, q := range backup.Quarantines {
-		if _, err := tx.Exec("INSERT INTO quarantines (id, digest, environment, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7)", q.ID, q.Digest, q.Environment, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID); err != nil {
+		if _, err := tx.Exec("INSERT INTO quarantines (id, digest, environment, tenant, quarantined_by, quarantined_at, reason, incident_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", q.ID, q.Digest, q.Environment, q.Tenant, q.QuarantinedBy, q.QuarantinedAt.UTC(), q.Reason, q.IncidentID); err != nil {
 			return err
 		}
 	}
 	if err := restoreAuthorizations(tx, backup); err != nil {
+		return err
+	}
+	if err := restoreEvents(tx, backup.RevocationEvents); err != nil {
 		return err
 	}
 	return tx.Commit()

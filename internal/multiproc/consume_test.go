@@ -34,8 +34,8 @@ func TestProcessesStartingTogetherMigrateOnce(t *testing.T) {
 		}
 	}
 	d := openDB(t, db)
-	if n := countRows(t, d, "SELECT COUNT(*) FROM schema_migrations"); n != 4 {
-		t.Fatalf("schema_migrations has %d rows, want 4", n)
+	if n := countRows(t, d, "SELECT COUNT(*) FROM schema_migrations"); n != 6 {
+		t.Fatalf("schema_migrations has %d rows, want 6", n)
 	}
 }
 

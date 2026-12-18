@@ -18,6 +18,7 @@ func TestTrustBundlePolicyAndProduction(t *testing.T) {
 	q, _ := basePolicy(t)
 	q.Signatures.TrustedKeys = nil
 	q.Signatures.TrustBundle = true
+	q = withProductionInvariants(q)
 	if err := q.Validate(); err != nil {
 		t.Fatalf("a registry-backed policy without keys is valid: %v", err)
 	}
@@ -40,7 +41,7 @@ func TestARegistryBackedPolicyCanRequireSignatures(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatalf("a registry-backed policy that requires signatures must load: %v", err)
 	}
-	if err := p.ValidateProduction(); err != nil {
+	if err := withProductionInvariants(p).ValidateProduction(); err != nil {
 		t.Fatalf("production accepts it: %v", err)
 	}
 	q, err := p.WithRegistryKeys([]attestation.TrustedKey{k}, nil)

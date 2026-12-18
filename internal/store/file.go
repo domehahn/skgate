@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/pkg/revfeed"
 )
 
 type FileStore struct {
@@ -24,6 +25,7 @@ type FileStore struct {
 	quarantines string
 	auths       string
 	consumes    string
+	events      string
 	lockPath    string
 }
 
@@ -39,6 +41,7 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 		quarantines: filepath.Join(dataDir, "quarantines.ndjson"),
 		auths:       filepath.Join(dataDir, "authorizations.ndjson"),
 		consumes:    filepath.Join(dataDir, "consumptions.ndjson"),
+		events:      filepath.Join(dataDir, "revocation_events.ndjson"),
 		lockPath:    filepath.Join(dataDir, ".store.lock"),
 	}, nil
 }
@@ -137,6 +140,9 @@ func (fs *FileStore) Promote(p Promotion) error {
 	if validDecision.Environment != p.Environment {
 		return fmt.Errorf("decision environment %s mismatch promotion environment %s", validDecision.Environment, p.Environment)
 	}
+	if validDecision.Tenant != p.Tenant {
+		return fmt.Errorf("decision tenant %q mismatch promotion tenant %q", validDecision.Tenant, p.Tenant)
+	}
 	if !validDecision.ExpiresAt.IsZero() && time.Now().After(validDecision.ExpiresAt) {
 		return fmt.Errorf("decision_id %q has expired at %s", p.DecisionID, validDecision.ExpiresAt.Format(time.RFC3339))
 	}
@@ -147,7 +153,7 @@ func (fs *FileStore) Promote(p Promotion) error {
 		return fmt.Errorf("read revocations for promotion check: %w", err)
 	}
 	for _, r := range allRevs {
-		if r.Digest == p.Digest && (r.Environment == "" || r.Environment == p.Environment) {
+		if r.Digest == p.Digest && envApplies(r.Environment, p.Environment) && TenantApplies(r.Tenant, p.Tenant) {
 			return fmt.Errorf("digest %s is revoked in environment %q, promotion denied", p.Digest, p.Environment)
 		}
 	}
@@ -158,7 +164,7 @@ func (fs *FileStore) Promote(p Promotion) error {
 		return fmt.Errorf("read quarantines for promotion check: %w", err)
 	}
 	for _, q := range allQuars {
-		if q.Digest == p.Digest && (q.Environment == "" || q.Environment == p.Environment) {
+		if q.Digest == p.Digest && envApplies(q.Environment, p.Environment) && TenantApplies(q.Tenant, p.Tenant) {
 			return fmt.Errorf("digest %s is quarantined in environment %q, promotion denied", p.Digest, p.Environment)
 		}
 	}
@@ -203,6 +209,9 @@ func (fs *FileStore) Revoke(r Revocation) error {
 	if r.RevokedAt.IsZero() {
 		r.RevokedAt = time.Now().UTC()
 	}
+	if err := fs.appendEventsLocked(revokeEvent(r)); err != nil {
+		return err
+	}
 	return appendNDJSON(fs.revocations, r)
 }
 
@@ -226,13 +235,17 @@ func (fs *FileStore) GetRevocations(env string) ([]Revocation, error) {
 }
 
 func (fs *FileStore) IsRevoked(digest, env string) (bool, error) {
+	return fs.IsRevokedFor(digest, env, "")
+}
+
+func (fs *FileStore) IsRevokedFor(digest, env, tenant string) (bool, error) {
 	// All revocations, not those filtered to env: a revocation without an environment applies to every environment (as in SQLStore.IsRevoked).
 	revs, err := fs.GetRevocations("")
 	if err != nil {
 		return false, err
 	}
 	for _, r := range revs {
-		if r.Digest == digest && (r.Environment == "" || r.Environment == env) {
+		if r.Digest == digest && envApplies(r.Environment, env) && TenantApplies(r.Tenant, tenant) {
 			return true, nil
 		}
 	}
@@ -250,6 +263,9 @@ func (fs *FileStore) Quarantine(q Quarantine) error {
 	}
 	if q.QuarantinedAt.IsZero() {
 		q.QuarantinedAt = time.Now().UTC()
+	}
+	if err := fs.appendEventsLocked(quarantineEvent(q)); err != nil {
+		return err
 	}
 	return appendNDJSON(fs.quarantines, q)
 }
@@ -274,19 +290,25 @@ func (fs *FileStore) GetQuarantines(env string) ([]Quarantine, error) {
 }
 
 func (fs *FileStore) IsQuarantined(digest, env string) (bool, error) {
+	return fs.IsQuarantinedFor(digest, env, "")
+}
+
+func (fs *FileStore) IsQuarantinedFor(digest, env, tenant string) (bool, error) {
 	quars, err := fs.GetQuarantines("")
 	if err != nil {
 		return false, err
 	}
 	for _, q := range quars {
-		if q.Digest == digest && (q.Environment == "" || q.Environment == env) {
+		if q.Digest == digest && envApplies(q.Environment, env) && TenantApplies(q.Tenant, tenant) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func (fs *FileStore) Unquarantine(id string) error {
+func (fs *FileStore) Unquarantine(id string) error { return fs.UnquarantineFor(id, "") }
+
+func (fs *FileStore) UnquarantineFor(id, tenant string) error {
 	unlock, lerr := fs.lockWrite()
 	if lerr != nil {
 		return lerr
@@ -297,10 +319,17 @@ func (fs *FileStore) Unquarantine(id string) error {
 		return err
 	}
 	var remaining []Quarantine
+	var lifted []revfeed.Event
+	now := time.Now()
 	for _, q := range all {
-		if q.ID != id && q.Digest != id {
+		if (q.ID != id && q.Digest != id) || (tenant != "" && q.Tenant != tenant) {
 			remaining = append(remaining, q)
+		} else {
+			lifted = append(lifted, unquarantineEvent(q, now))
 		}
+	}
+	if err := fs.appendEventsLocked(lifted...); err != nil {
+		return err
 	}
 	return rewriteNDJSON(fs.quarantines, remaining)
 }
@@ -334,15 +363,20 @@ func (fs *FileStore) Backup() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read consumptions for backup: %w", err)
 	}
+	evs, err := readNDJSON[revfeed.Event](fs.events)
+	if err != nil {
+		return nil, fmt.Errorf("read revocation events for backup: %w", err)
+	}
 	backup := BackupData{
-		SchemaVersion:  "1.0.0",
-		ExportedAt:     time.Now().UTC(),
-		Decisions:      decs,
-		Promotions:     proms,
-		Revocations:    revs,
-		Quarantines:    quars,
-		Authorizations: auths,
-		Consumptions:   cons,
+		SchemaVersion:    "1.0.0",
+		ExportedAt:       time.Now().UTC(),
+		Decisions:        decs,
+		Promotions:       proms,
+		Revocations:      revs,
+		Quarantines:      quars,
+		Authorizations:   auths,
+		Consumptions:     cons,
+		RevocationEvents: evs,
 	}
 	return json.MarshalIndent(backup, "", "  ")
 }
@@ -358,6 +392,9 @@ func (fs *FileStore) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &backup); err != nil {
 		return fmt.Errorf("unmarshal backup data: %w", err)
 	}
+	if err := checkChain(backup.RevocationEvents); err != nil {
+		return err // checked before anything is removed: a refused backup leaves the store as it was
+	}
 
 	_ = os.Remove(fs.decisions)
 	_ = os.Remove(fs.promotions)
@@ -365,6 +402,10 @@ func (fs *FileStore) Restore(data []byte) error {
 	_ = os.Remove(fs.quarantines)
 	_ = os.Remove(fs.auths)
 	_ = os.Remove(fs.consumes)
+	_ = os.Remove(fs.events)
+	if err := rewriteNDJSON(fs.events, backup.RevocationEvents); err != nil {
+		return err
+	}
 	for _, a := range backup.Authorizations {
 		if err := appendNDJSON(fs.auths, a); err != nil {
 			return err

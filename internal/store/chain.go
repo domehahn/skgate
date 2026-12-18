@@ -97,10 +97,14 @@ func anchorStatement(a Anchor) []byte {
 }
 
 // NewAnchor builds and signs the anchor of a head.
-func NewAnchor(h ChainHead, at time.Time, signer *contract.Signer) Anchor {
+func NewAnchor(h ChainHead, at time.Time, signer *contract.Signer) (Anchor, error) {
 	a := Anchor{Version: 1, Epoch: h.Epoch, Seq: h.Seq, Head: h.Hash, At: at.UTC().Format(time.RFC3339), KeyID: signer.KeyID()}
-	a.Sig = base64.StdEncoding.EncodeToString(signer.SignStatement(anchorDomain, anchorStatement(a)))
-	return a
+	sig, err := signer.SignStatement(anchorDomain, anchorStatement(a))
+	if err != nil {
+		return Anchor{}, fmt.Errorf("sign anchor: %w", err)
+	}
+	a.Sig = base64.StdEncoding.EncodeToString(sig)
+	return a, nil
 }
 
 // Anchorer appends signed anchors to a file (one JSON object per line, O_APPEND, fsync). Several skgate processes may share one file; the file
@@ -118,7 +122,10 @@ func NewAnchorer(path string, signer *contract.Signer) *Anchorer {
 
 // Write records the anchor durably; it returns only once the line is on disk.
 func (a *Anchorer) Write(h ChainHead) (Anchor, error) {
-	an := NewAnchor(h, a.now(), a.signer)
+	an, err := NewAnchor(h, a.now(), a.signer)
+	if err != nil {
+		return Anchor{}, err
+	}
 	line, _ := json.Marshal(an)
 	line = append(line, '\n')
 	a.mu.Lock()
@@ -293,7 +300,11 @@ func (s *SQLStore) BumpEpoch(signer *contract.Signer, now time.Time) (EpochState
 		return EpochState{}, err
 	}
 	next := EpochState{Epoch: cur.Epoch + 1, EffectiveAt: now.UTC().Truncate(time.Microsecond), KeyID: signer.KeyID()}
-	next.Signature = base64.StdEncoding.EncodeToString(signer.SignStatement(epochDomain, epochStatement(next.Epoch, next.EffectiveAt)))
+	esig, err := signer.SignStatement(epochDomain, epochStatement(next.Epoch, next.EffectiveAt))
+	if err != nil {
+		return EpochState{}, fmt.Errorf("sign epoch: %w", err)
+	}
+	next.Signature = base64.StdEncoding.EncodeToString(esig)
 	if _, err := tx.Exec(`INSERT INTO store_epoch (id, epoch, effective_at, key_id, signature) VALUES (1,$1,$2,$3,$4)
 ON CONFLICT (id) DO UPDATE SET epoch = EXCLUDED.epoch, effective_at = EXCLUDED.effective_at, key_id = EXCLUDED.key_id, signature = EXCLUDED.signature`,
 		next.Epoch, next.EffectiveAt, next.KeyID, next.Signature); err != nil {

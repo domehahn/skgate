@@ -66,9 +66,10 @@ type Payload struct {
 }
 
 // SignStatement signs a store-integrity statement (epoch records, chain anchors) with the decision key. The domain string separates these
-// signatures from DSSE decision envelopes: a signature over a statement is never valid as anything else, and the other way round.
-func (s *Signer) SignStatement(domain string, msg []byte) []byte {
-	return ed25519.Sign(s.priv, statementBytes(domain, msg))
+// signatures from DSSE decision envelopes: a signature over a statement is never valid as anything else, and the other way round. It fails when the
+// key custody service fails (the caller refuses; nothing unsigned is written).
+func (s *Signer) SignStatement(domain string, msg []byte) ([]byte, error) {
+	return s.signMessage(statementBytes(domain, msg))
 }
 
 // VerifyStatement checks a signature made by SignStatement.
@@ -80,9 +81,39 @@ func statementBytes(domain string, msg []byte) []byte {
 	return append([]byte("skgate-statement/v1\x00"+domain+"\x00"), msg...)
 }
 
-// Signer holds the Ed25519 decision key.
+// Key custody of a decision (or evaluation-authorizer) key: where the private key lives.
+const (
+	// CustodyMemory: an in-process key handed over by the caller (tests, tooling).
+	CustodyMemory = "memory"
+	// CustodyFile: a hex key file read by `--decision-key-file`. Refused in production mode (decision D8).
+	CustodyFile = "file"
+	// CustodyTransit: the key lives in OpenBao (or Vault) Transit; skgate only ever sees the public key and signatures (TransitKeySigner).
+	CustodyTransit = "openbao-transit"
+)
+
+// KeySigner is the raw Ed25519 signing operation behind a Signer: an in-process key, or a key custody service that never hands out the private key.
+// SignMessage signs exactly msg (pure Ed25519, no pre-hash); an error means nothing was signed.
+type KeySigner interface {
+	Public() ed25519.PublicKey
+	SignMessage(msg []byte) ([]byte, error)
+	Custody() string
+}
+
+// memoryKey is a KeySigner over an in-process private key.
+type memoryKey struct {
+	priv    ed25519.PrivateKey
+	custody string
+}
+
+func (m memoryKey) Public() ed25519.PublicKey { return m.priv.Public().(ed25519.PublicKey) }
+func (m memoryKey) Custody() string           { return m.custody }
+func (m memoryKey) SignMessage(msg []byte) ([]byte, error) {
+	return ed25519.Sign(m.priv, msg), nil
+}
+
+// Signer holds the Ed25519 decision key (or a handle to it in a key custody service).
 type Signer struct {
-	priv   ed25519.PrivateKey
+	key    KeySigner
 	issuer string
 	keyID  string
 }
@@ -97,13 +128,22 @@ func NewSigner(priv ed25519.PrivateKey, issuer string) (*Signer, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return nil, errors.New("decision key must be a 64-byte Ed25519 private key")
 	}
+	return NewSignerFrom(memoryKey{priv: priv, custody: CustodyMemory}, issuer)
+}
+
+// NewSignerFrom wraps any KeySigner (for example a TransitKeySigner). The public key must be a valid Ed25519 key.
+func NewSignerFrom(k KeySigner, issuer string) (*Signer, error) {
+	if k == nil || len(k.Public()) != ed25519.PublicKeySize {
+		return nil, errors.New("decision key: no valid Ed25519 public key")
+	}
 	if strings.TrimSpace(issuer) == "" {
 		issuer = "skgate-admission-plane"
 	}
-	return &Signer{priv: priv, issuer: issuer, keyID: KeyID(priv.Public().(ed25519.PublicKey))}, nil
+	return &Signer{key: k, issuer: issuer, keyID: KeyID(k.Public())}, nil
 }
 
 // LoadSigner reads a hex-encoded Ed25519 private key (64-byte key or 32-byte seed). The file must not be accessible to group or others.
+// The signer's custody is CustodyFile: production mode refuses it (decision D8).
 func LoadSigner(path, issuer string) (*Signer, error) {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -123,22 +163,41 @@ func LoadSigner(path, issuer string) (*Signer, error) {
 	if err != nil {
 		return nil, errors.New("decision key: not hex-encoded")
 	}
+	var priv ed25519.PrivateKey
 	switch len(b) {
 	case ed25519.SeedSize:
-		return NewSigner(ed25519.NewKeyFromSeed(b), issuer)
+		priv = ed25519.NewKeyFromSeed(b)
 	case ed25519.PrivateKeySize:
-		return NewSigner(ed25519.PrivateKey(b), issuer)
+		priv = ed25519.PrivateKey(b)
+	default:
+		return nil, errors.New("decision key: want a 32-byte seed or 64-byte Ed25519 private key in hex")
 	}
-	return nil, errors.New("decision key: want a 32-byte seed or 64-byte Ed25519 private key in hex")
+	return NewSignerFrom(memoryKey{priv: priv, custody: CustodyFile}, issuer)
 }
 
-func (s *Signer) PublicKey() ed25519.PublicKey { return s.priv.Public().(ed25519.PublicKey) }
+func (s *Signer) PublicKey() ed25519.PublicKey { return s.key.Public() }
 func (s *Signer) Issuer() string               { return s.issuer }
 func (s *Signer) KeyID() string                { return s.keyID }
 
+// Custody says where the private key lives (CustodyMemory, CustodyFile or CustodyTransit).
+func (s *Signer) Custody() string { return s.key.Custody() }
+
 // PublicKeyHex is the value skrun's --skgate-key-file holds.
 func (s *Signer) PublicKeyHex() string {
-	return hex.EncodeToString(s.priv.Public().(ed25519.PublicKey))
+	return hex.EncodeToString(s.key.Public())
+}
+
+// signMessage signs msg and checks the signature against the signer's own public key before it is used: a custody service that answers with
+// anything else is a refusal.
+func (s *Signer) signMessage(msg []byte) ([]byte, error) {
+	sig, err := s.key.SignMessage(msg)
+	if err != nil {
+		return nil, fmt.Errorf("decision key (%s): %w", s.key.Custody(), err)
+	}
+	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(s.key.Public(), msg, sig) {
+		return nil, fmt.Errorf("decision key (%s): the signature does not verify under the signer's public key", s.key.Custody())
+	}
+	return sig, nil
 }
 
 // Sign wraps the payload in a DSSE envelope. IssuedBy and KeyID of the payload are set from the signer.
@@ -153,7 +212,10 @@ func (s *Signer) Sign(p Payload) (attestation.DSSEEnvelope, error) {
 	if err != nil {
 		return attestation.DSSEEnvelope{}, err
 	}
-	sig := ed25519.Sign(s.priv, attestation.PAE(PayloadType, raw))
+	sig, err := s.signMessage(attestation.PAE(PayloadType, raw))
+	if err != nil {
+		return attestation.DSSEEnvelope{}, err
+	}
 	return attestation.DSSEEnvelope{
 		PayloadType: PayloadType,
 		Payload:     base64.StdEncoding.EncodeToString(raw),

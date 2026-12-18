@@ -32,7 +32,8 @@ const ADPHarnessBridge = "adp-harness-driver"
 //   - adp-harness: the cases were executed by the ADP agent harness with a REAL model (model_mode "provider", runner-metered). It is the adapter a
 //     production evaluation rests on, and it is accepted only with model_mode "provider" and the bridge adp-harness-driver.
 //   - skeval-scripted: skeval's deterministic tool-call harness around the skill's real code in the real sandbox. No agent or model decides anything;
-//     a purely scripted evaluation is accepted only outside production (SKGATE-EVALUATION-SCRIPTED-ONLY in production).
+//     a purely scripted evaluation is accepted only in the explicitly configured "dev" environment of a non-production server (decision D7;
+//     SKGATE-EVALUATION-SCRIPTED-ONLY everywhere else, staging included).
 //   - stand-in: accepted only for the environments policy.assurance.stand_in_environments names (never production). Unknown adapters are treated alike.
 const (
 	ScriptedHarnessAdapter = "skeval-scripted"

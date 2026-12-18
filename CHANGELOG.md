@@ -1,0 +1,49 @@
+# Changelog
+
+## Unreleased: WP3, production invariants and plumbing
+
+Breaking changes are marked **breaking**. Upgrade steps are in [docs/MIGRATION.md](docs/MIGRATION.md).
+
+### Production invariants
+
+* **breaking.** `ValidateProduction`, and therefore `serve`, `evaluate` and `reassess` with `--production`, refuses a policy unless
+  `assurance.require_evaluation`, `require_complete` and `require_tree_digest` are all true. See
+  [docs/PRODUCTION_INVARIANTS.md](docs/PRODUCTION_INVARIANTS.md) (E07-R025).
+* **breaking (D7).** Scripted (model-less) evaluations are refused as admission evidence in every environment. The one exception is a `dev`
+  environment that the policy opts in with `assurance.scripted_evaluation_environments: ["dev"]`. Staging refuses them as well, and production
+  refuses the switch itself.
+
+### Decision signing (D8)
+
+* **breaking (D8).** The decision key can be signed through OpenBao Transit: `--decision-key-transit`, `--transit-mount`,
+  `--decision-key-transit-key`, `--transit-token-file` or `SKGATE_TRANSIT_TOKEN`, and `--transit-ca-file`. The evaluation-authorizer key works
+  the same way: `--evaluation-authorizer-key-transit-key`. In production:
+  * key files are refused;
+  * Transit and `--gate-id` are required.
+
+  The `store` tooling uses the same flags.
+* **Decision Contract v1.1** (`signed_decision_v1_1`): the v1 payload plus `production`, `gate_id` and `key_custody`, signed with the decision
+  key. The v1 envelope is unchanged (E07-R036).
+
+### Tenants, approvals and revocations
+
+* **Tenant scoping** for revocations, quarantines, promotions and status (E07-R026):
+  * PostgreSQL migration 5;
+  * the JWT `tenant` claim;
+  * cross-tenant isolation over HTTP;
+  * an untenanted question is answered by every record (fail closed);
+  * the CLI takes `--tenant`.
+* **Approval revocation** (`approval:<digest>`, and `key:<approver>`) at admission. Decisions record the approvals they used
+  (`approval_digests`, `approver_key_ids`). A later revocation of those, or of `evaluation:<record digest>`, invalidates the decision at status,
+  authorization and consume (E07-R010).
+* **Signed revocation feed** `GET /api/v1/revocations/feed`. It is append-only, hash-chained and gap-free (PostgreSQL migration 6) and is part
+  of backup and restore. Each page is DSSE-signed with the decision key and nonce-bound, and is valid for 5 minutes. Its verifier and client is
+  `pkg/revfeed`, with no internal imports; it refuses rollback, gaps, forks, another gate or key, and stale pages (E06-R021, D5).
+* **Offline-decision bundles** (E06-R026): `POST /api/v1/offline-bundles`, only with `policy.offline`. A bundle is signed, expiring and carries a
+  revocation snapshot. It is verified with `pkg/offline`.
+
+### Documentation
+
+* [docs/DECISIONS.md](docs/DECISIONS.md) (D5, D7, D8)
+* [docs/REVOCATION_FEED.md](docs/REVOCATION_FEED.md)
+* the v1.1 section of [docs/DECISION_CONTRACT.md](docs/DECISION_CONTRACT.md)

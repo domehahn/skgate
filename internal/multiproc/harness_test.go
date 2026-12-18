@@ -28,6 +28,7 @@ import (
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
 	"github.com/domehahn/skgate/internal/testutil"
+	"github.com/domehahn/skgate/internal/testutil/transitstub"
 	"github.com/domehahn/skgate/internal/trustbundle"
 )
 
@@ -182,6 +183,9 @@ type fixture struct {
 	policy  string
 	keyFile string
 	pubHex  string
+	// transit is the loopback OpenBao Transit stand-in holding the decision key (the same key as keyFile, which the store tooling reads) and the
+	// evaluation-authorizer key a production server needs because the policy carries an evaluation block
+	transit *transitstub.Stub
 	// the trust registry (production refuses keys listed in the policy file): a root-signed bundle with the evidence key, the pinned root key
 	bundle, rootKeyFile string
 	decID               string // an ALLOW decision, evaluated once and stored in the database
@@ -270,7 +274,8 @@ type extra struct {
 func (fx *fixture) newProc(t *testing.T, name string, e extra) *proc {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	args := []string{"serve", "--production", "--policy", fx.policy, "--decision-key-file", fx.keyFile, "--addr", addr, "--storage", "postgres", "--dsn", e.storageDSN,
+	// D8: production keys live in OpenBao Transit; the processes reach the test's loopback Transit stub, which holds the same decision key as fx.keyFile
+	args := []string{"serve", "--production", "--policy", fx.policy, "--gate-id", "mp-gate", "--decision-key-transit", fx.transit.URL, "--evaluation-authorizer-key-transit-key", "skgate-evaluation-authorizer", "--addr", addr, "--storage", "postgres", "--dsn", e.storageDSN,
 		"--trust-bundle", fx.bundle, "--trust-root-key-file", fx.rootKeyFile, "--trust-state", filepath.Join(fx.dir, "trust-state-"+name+".json"), "--trust-genesis"}
 	if len(e.anchors) > 0 {
 		args = append(args, "--anchor-file", strings.Join(e.anchors, ","))
@@ -281,7 +286,7 @@ func (fx *fixture) newProc(t *testing.T, name string, e extra) *proc {
 	if e.interval != "" {
 		args = append(args, "--integrity-interval", e.interval)
 	}
-	p := &proc{t: t, fx: fx, name: name, addr: addr, args: args, env: e.env}
+	p := &proc{t: t, fx: fx, name: name, addr: addr, args: args, env: append([]string{"SKGATE_TRANSIT_TOKEN=" + fx.transit.Token}, e.env...)}
 	t.Cleanup(p.kill9)
 	return p
 }
@@ -294,9 +299,12 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	dir := t.TempDir()
 	fx := &fixture{dir: dir, digest: dg}
 	evPriv, evKey := testutil.Key(t, "evidence-key")
+	vePriv, veKey := testutil.KeyFor(t, "ve-key", attestation.PurposeEvaluationVerifier)
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "mp", "environments": []string{"production"},
-		"assurance":    map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true},
+		// every production invariant (require_evaluation, require_complete, require_tree_digest): production refuses a policy without them
+		"assurance":    testutil.ProductionAssurance(),
+		"evaluation":   testutil.ProductionEvaluationPolicy(),
 		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
 		"provenance":   map[string]any{"required": false},
@@ -310,7 +318,7 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	}
 	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
 	env, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-		TrustedKeys: []attestation.TrustedKey{evKey}})
+		TrustedKeys: []attestation.TrustedKey{evKey, veKey}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,17 +338,31 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	}
 	pb, _ := os.ReadFile(pub)
 	fx.pubHex = strings.TrimSpace(string(pb))
-	fx.evidence(t, evPriv)
+	kb, _ := os.ReadFile(fx.keyFile)
+	seed, err := hex.DecodeString(strings.TrimSpace(string(kb)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.transit = transitstub.New()
+	t.Cleanup(fx.transit.Close)
+	fx.transit.AddKey("skgate-decision", ed25519.PrivateKey(seed))
+	fx.transit.AddKey("skgate-evaluation-authorizer", nil)
+	fx.evidence(t, evPriv, vePriv)
 	return fx
 }
 
 var evidenceBody []byte
 
-func (fx *fixture) evidence(t *testing.T, evPriv ed25519.PrivateKey) {
+// mpTree is the tree digest the signed evidence carries (production requires one) and the verified evaluation is bound to.
+const mpTree = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+func (fx *fixture) evidence(t *testing.T, evPriv, vePriv ed25519.PrivateKey) {
 	ev := testutil.Clean(fx.digest, time.Now())
+	ev.Subject.TreeDigest = mpTree
 	env := testutil.Sign(ev, evPriv, "evidence-key")
+	ve := testutil.SignEvaluation(testutil.ProductionEvaluation(fx.digest, mpTree, time.Now(), "ve-key"), vePriv, "ve-key")
 	body := map[string]any{"subject": map[string]any{"name": "mp", "version": "1.0.0", "digest": fx.digest}, "environment": "production",
-		"evidence": map[string]any{"subject_digest": fx.digest, "security_evidence": env}}
+		"evidence": map[string]any{"subject_digest": fx.digest, "security_evidence": env, "verified_evaluation": ve}}
 	evidenceBody, _ = json.Marshal(body)
 }
 

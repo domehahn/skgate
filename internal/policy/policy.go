@@ -35,10 +35,21 @@ type Policy struct {
 	Runtime       RuntimePolicy    `json:"runtime"`
 	// Evaluation switches this skgate into assurance mode for evaluation runs (docs/EVALUATION_ISSUER.md). Absent: the evaluation endpoints are off.
 	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
+	// Offline enables signed offline-decision bundles (pkg/offline, E06-R026). Absent: skgate issues none, and a consumer must not act offline.
+	Offline *OfflinePolicy `json:"offline,omitempty"`
 
 	// registryApplied is set by WithRegistryKeys: the keys of this policy value came from a verified trust registry, not from the file.
 	registryApplied bool
 }
+
+// OfflinePolicy is the explicit, time-bound permission to act on admission decisions without reaching the gate.
+type OfflinePolicy struct {
+	// MaxTTLSeconds is the longest an offline bundle may be valid: 60 .. 604800 (7 days). A bundle never outlives a decision it carries.
+	MaxTTLSeconds int `json:"max_ttl_seconds"`
+}
+
+// MaxOfflineTTLSeconds is the ceiling of offline.max_ttl_seconds (pkg/offline.MaxLifetime).
+const MaxOfflineTTLSeconds = 7 * 24 * 3600
 
 // EvaluationPolicy configures the Evaluation Authorization issuer (assurance mode): skgate, as the assurance authority, signs the twin Evaluation
 // Authorizations skeval and skrun consume (skeval docs/EVALUATION_AUTHORIZATION.md). It issues NO execution authorization and no decision. Nothing here
@@ -164,6 +175,19 @@ type AssurancePolicy struct {
 	// with purpose evaluation-verifier) a precondition of ALLOW: the `evaluation` check is derived from it and must be "executed" (all required
 	// cases executed, coverage sufficient, passed). It never replaces require_complete, it adds to it, and it is the only way an evaluation counts.
 	RequireEvaluation bool `json:"require_evaluation,omitempty"`
+	// ScriptedEvaluationEnvironments names the environments in which a purely scripted evaluation (harness adapter skeval-scripted: no agent, no
+	// model) counts as admission evidence. Decision D7: only an explicitly configured development environment named "dev" may be listed; every other
+	// environment (staging included) refuses a scripted evaluation with SKGATE-EVALUATION-SCRIPTED-ONLY, and production refuses a policy that lists any.
+	ScriptedEvaluationEnvironments []string `json:"scripted_evaluation_environments,omitempty"`
+}
+
+// ScriptedEvaluationEnvironment is the one environment name decision D7 allows in assurance.scripted_evaluation_environments.
+const ScriptedEvaluationEnvironment = "dev"
+
+// AcceptsScriptedEvaluation reports whether a purely scripted evaluation counts for env (decision D7): only when env is the explicitly configured "dev"
+// environment of this policy. A production server never accepts one (the caller checks Evaluator.Production as well).
+func (p Policy) AcceptsScriptedEvaluation(env string) bool {
+	return env == ScriptedEvaluationEnvironment && slices.Contains(p.Assurance.ScriptedEvaluationEnvironments, env) && slices.Contains(p.Environments, env)
 }
 
 // ReviewApprovalCapability is the capability name a signed approval must carry to accept a REVIEW verdict.
@@ -265,6 +289,9 @@ func (p Policy) Validate() error {
 	if p.Assurance.Provider == "" {
 		return fmt.Errorf("assurance.provider is required")
 	}
+	if p.Offline != nil && (p.Offline.MaxTTLSeconds < 60 || p.Offline.MaxTTLSeconds > MaxOfflineTTLSeconds) {
+		return fmt.Errorf("offline.max_ttl_seconds must be between 60 and %d", MaxOfflineTTLSeconds)
+	}
 	if _, err := semver.Parse(p.Assurance.MinimumVersion); err != nil {
 		return fmt.Errorf("assurance.minimum_version: %w", err)
 	}
@@ -299,6 +326,14 @@ func (p Policy) Validate() error {
 		}
 		if !slices.Contains(p.Environments, e) {
 			return fmt.Errorf("assurance.stand_in_environments: %q is not one of the environments this policy serves", e)
+		}
+	}
+	for _, e := range p.Assurance.ScriptedEvaluationEnvironments {
+		if e != ScriptedEvaluationEnvironment {
+			return fmt.Errorf("assurance.scripted_evaluation_environments: %q is refused: a scripted (model-less) evaluation counts only in the explicitly configured development environment %q (decision D7)", e, ScriptedEvaluationEnvironment)
+		}
+		if !slices.Contains(p.Environments, e) {
+			return fmt.Errorf("assurance.scripted_evaluation_environments: %q is not one of the environments this policy serves", e)
 		}
 	}
 	if err := p.validateEvaluation(); err != nil {
@@ -487,7 +522,9 @@ func IsProductionEnvironment(env string) bool {
 	return false
 }
 
-// ValidateProduction adds the checks that only hold in production: no test-only switches.
+// ValidateProduction adds the checks that only hold in production: no test-only switches, keys only from the trust registry, and the assurance
+// invariants (require_evaluation, require_complete, require_tree_digest) all set. Every production entry point (serve --production,
+// evaluate --production) calls it; there is no flag that relaxes it.
 func (p Policy) ValidateProduction() error {
 	if err := p.Validate(); err != nil {
 		return err
@@ -501,7 +538,32 @@ func (p Policy) ValidateProduction() error {
 	if !p.Signatures.TrustBundle {
 		return fmt.Errorf("production requires signatures.trust_bundle: trusted keys come from a root-signed, versioned, rollback-protected trust registry (docs/TRUST_REGISTRY.md), never from keys listed in the policy file (those are for non-production use only)")
 	}
+	// The assurance invariants of a production gate (docs/PRODUCTION_INVARIANTS.md). Each one closes a path to an ALLOW without the evidence it
+	// names: without require_evaluation a production gate admits with no evaluation at all, without require_complete on incomplete skil evidence,
+	// without require_tree_digest a package skrun can never bind. None of them can be switched off for production.
+	if missing := p.MissingProductionInvariants(); len(missing) > 0 {
+		return fmt.Errorf("production requires %s: a production policy may not admit without them (docs/PRODUCTION_INVARIANTS.md)", strings.Join(missing, ", "))
+	}
+	if len(p.Assurance.ScriptedEvaluationEnvironments) > 0 {
+		return fmt.Errorf("assurance.scripted_evaluation_environments is refused in production: a scripted (model-less) evaluation never counts for a production gate (decision D7)")
+	}
 	return nil
+}
+
+// MissingProductionInvariants lists the assurance switches a production policy must set and this one does not (assurance.require_evaluation,
+// assurance.require_complete, assurance.require_tree_digest). Empty means all are set.
+func (p Policy) MissingProductionInvariants() []string {
+	var missing []string
+	if !p.Assurance.RequireEvaluation {
+		missing = append(missing, "assurance.require_evaluation=true")
+	}
+	if !p.Assurance.RequireComplete {
+		missing = append(missing, "assurance.require_complete=true")
+	}
+	if !p.Assurance.RequireTreeDigest {
+		missing = append(missing, "assurance.require_tree_digest=true")
+	}
+	return missing
 }
 
 func (p Policy) SupportsEnvironment(env string) bool { return slices.Contains(p.Environments, env) }

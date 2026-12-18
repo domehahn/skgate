@@ -41,3 +41,24 @@ func TestPrincipalIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestPrincipalTenantClaim(t *testing.T) {
+	a := NewAuthenticator("secret-token-0123456789", []byte("jwt-secret"))
+	exp := time.Now().Add(time.Hour).Unix()
+	p, err := a.AuthenticatePrincipal("Bearer " + signedJWT([]byte("jwt-secret"), map[string]any{"sub": "alice", "role": "admin", "tenant": "acme-1", "exp": exp}))
+	if err != nil || p.Tenant != "acme-1" {
+		t.Fatalf("tenant claim not carried: %+v %v", p, err)
+	}
+	p, err = a.AuthenticatePrincipal("Bearer " + signedJWT([]byte("jwt-secret"), map[string]any{"sub": "alice", "role": "admin", "exp": exp}))
+	if err != nil || p.Tenant != "" {
+		t.Fatalf("untenanted jwt: %+v %v", p, err)
+	}
+	for _, bad := range []string{"../x", "a b", "-lead", string(make([]byte, 200))} {
+		if _, err := a.AuthenticatePrincipal("Bearer " + signedJWT([]byte("jwt-secret"), map[string]any{"sub": "alice", "role": "admin", "tenant": bad, "exp": exp})); err == nil {
+			t.Errorf("malformed tenant %q accepted", bad)
+		}
+	}
+	if p, _ := a.AuthenticatePrincipal("Bearer secret-token-0123456789"); p.Tenant != "" {
+		t.Errorf("a static token is bound to a tenant: %+v", p)
+	}
+}

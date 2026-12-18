@@ -139,12 +139,19 @@ type Decision struct {
 	EvaluationCheck string `json:"evaluation_check,omitempty"`
 	// EvaluationRecordDigest is the record digest of that verified evaluation, kept for audit.
 	EvaluationRecordDigest string `json:"evaluation_record_digest,omitempty"`
+	// ApprovalDigests are the ApprovalDigest of every signed approval this decision relied on, ApproverKeyIDs the keys that signed them. Revoking
+	// "approval:<digest>" or "key:<id>" later invalidates the decision (status revoked, no execution authorization, no consume).
+	ApprovalDigests []string `json:"approval_digests,omitempty"`
+	ApproverKeyIDs  []string `json:"approver_key_ids,omitempty"`
 	// EvidenceKeyID is the trusted key that signed the evidence the decision rests on: revoking the key (revocation "key:<id>") or the evidence
 	// (revocation "evidence:<digest>") invalidates the decision, its execution authorizations and, through the status answer, runs in flight.
 	EvidenceKeyID string `json:"evidence_key_id,omitempty"`
 	// SignedDecision is the Decision Contract v1 envelope (docs/DECISION_CONTRACT.md). Present only on ALLOW decisions made from signed
 	// evidence by a server that holds a decision key; this is what skrun verifies.
 	SignedDecision *attestation.DSSEEnvelope `json:"signed_decision,omitempty"`
-	Reasons        []Reason                  `json:"reasons"`
-	RuntimePolicy  *RuntimePolicy            `json:"runtime_policy,omitempty"`
+	// SignedDecisionV11 is the same ALLOW in Decision Contract v1.1 (payload type application/vnd.skgate.decision.v1.1+json): the v1 members plus
+	// production, gate_id and key_custody, so a consumer can refuse a decision of a non-production gate. Present exactly when SignedDecision is.
+	SignedDecisionV11 *attestation.DSSEEnvelope `json:"signed_decision_v1_1,omitempty"`
+	Reasons           []Reason                  `json:"reasons"`
+	RuntimePolicy     *RuntimePolicy            `json:"runtime_policy,omitempty"`
 }

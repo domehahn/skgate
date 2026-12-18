@@ -154,6 +154,35 @@ CREATE TRIGGER consumption_log_no_change BEFORE UPDATE OR DELETE ON consumption_
     FOR EACH ROW EXECUTE FUNCTION consumption_log_append_only();
 `,
 	},
+	{
+		// Tenant scoping of revocations, quarantines and promotions (E07-R026). Existing rows get tenant '' (they apply to every tenant, as before).
+		Version: 5,
+		Name:    "tenant_scoped_revocations",
+		SQL: `
+ALTER TABLE revocations ADD COLUMN IF NOT EXISTS tenant VARCHAR(128) NOT NULL DEFAULT '';
+ALTER TABLE quarantines ADD COLUMN IF NOT EXISTS tenant VARCHAR(128) NOT NULL DEFAULT '';
+ALTER TABLE promotions ADD COLUMN IF NOT EXISTS tenant VARCHAR(128) NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_revocations_digest_tenant ON revocations(digest, environment, tenant);
+CREATE INDEX IF NOT EXISTS idx_quarantines_digest_tenant ON quarantines(digest, environment, tenant);
+`,
+	},
+	{
+		Version: 6,
+		Name:    "revocation_feed_ledger",
+		SQL: `
+CREATE TABLE IF NOT EXISTS revocation_events (
+    seq BIGINT PRIMARY KEY CHECK (seq > 0),
+    action VARCHAR(32) NOT NULL,
+    identifier VARCHAR(512) NOT NULL,
+    environment VARCHAR(64) NOT NULL DEFAULT '',
+    tenant VARCHAR(128) NOT NULL DEFAULT '',
+    record_id VARCHAR(128) NOT NULL,
+    at VARCHAR(64) NOT NULL,
+    prev_hash VARCHAR(80) NOT NULL,
+    hash VARCHAR(80) NOT NULL UNIQUE
+);
+`,
+	},
 }
 
 // Migrate applies the pending migrations. Every migration runs in its own transaction under a PostgreSQL advisory lock, so replicas that start

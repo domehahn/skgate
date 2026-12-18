@@ -74,7 +74,8 @@ func runStore(args []string) error {
 	sub := args[0]
 	fs := flag.NewFlagSet("store "+sub, flag.ContinueOnError)
 	dsn := fs.String("dsn", os.Getenv("SKGATE_STORAGE_DSN"), "PostgreSQL DSN")
-	keyFile := fs.String("decision-key-file", os.Getenv("SKGATE_DECISION_KEY_FILE"), "decision key (signs the epoch; its public half verifies epoch and anchors)")
+	var keys signerFlags
+	keys.register(fs, false) // the decision key signs the epoch; its public half verifies epoch and anchors (file or Transit)
 	pubHex := fs.String("public-key", "", "hex Ed25519 public key (verify only)")
 	anchors := fs.String("anchor-file", "", "comma-separated anchor files to check the database against")
 	minEpoch := fs.Int64("min-epoch", 0, "lowest acceptable store epoch")
@@ -101,12 +102,12 @@ func runStore(args []string) error {
 		}
 		return printJSON(map[string]any{"epoch": e, "chain_head": h})
 	case "bump-epoch":
-		if *keyFile == "" {
-			return errors.New("bump-epoch needs --decision-key-file: an epoch only counts when the decision key signed it")
-		}
-		_, signer, err := loadPub(*keyFile, "")
+		signer, err := keys.decisionSigner()
 		if err != nil {
 			return err
+		}
+		if signer == nil {
+			return errors.New("bump-epoch needs --decision-key-transit or --decision-key-file: an epoch only counts when the decision key signed it")
 		}
 		e, err := in.BumpEpoch(signer, time.Now())
 		if err != nil {
@@ -115,8 +116,14 @@ func runStore(args []string) error {
 		fmt.Fprintf(os.Stderr, "epoch is now %d, effective %s. Set --min-epoch %d on every skgate process: authorizations issued before now can no longer be consumed.\n", e.Epoch, e.EffectiveAt.Format(time.RFC3339), e.Epoch)
 		return printJSON(e)
 	case "verify":
-		pub, _, err := loadPub(*keyFile, *pubHex)
-		if err != nil {
+		var pub ed25519.PublicKey
+		if keys.transitAddr != "" {
+			s, err := keys.decisionSigner()
+			if err != nil {
+				return err
+			}
+			pub = s.PublicKey()
+		} else if pub, _, err = loadPub(keys.keyFile, *pubHex); err != nil {
 			return err
 		}
 		o, err := integrityOptions(pub, parseAnchorFiles(*anchors), *minEpoch)

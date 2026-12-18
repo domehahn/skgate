@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -48,6 +49,9 @@ type JWTClaims struct {
 	IssuedAt  int64  `json:"iat"`
 	Role      Role   `json:"role"`
 	Roles     []Role `json:"roles,omitempty"`
+	// Tenant binds the caller to one tenant: every revocation, quarantine and promotion it makes is scoped to that tenant, and it sees or acts on
+	// no record or decision of another tenant. Absent: an operator principal, not bound to a tenant.
+	Tenant string `json:"tenant,omitempty"`
 }
 
 type Authenticator struct {
@@ -128,7 +132,12 @@ func (a *Authenticator) RegisterRSAPublicKey(kid string, pubKey *rsa.PublicKey) 
 type Principal struct {
 	Subject string
 	Role    Role
+	// Tenant is the tenant the principal is bound to (JWT claim "tenant"); "" for static API tokens and untenanted JWTs.
+	Tenant string
 }
+
+// tenantPattern is the shape of a tenant identifier carried by a JWT.
+var tenantPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // TokenSubject is the audit identity of a static API token: a short fingerprint, never the token itself.
 func TokenSubject(token string) string {
@@ -169,7 +178,10 @@ func (a *Authenticator) AuthenticatePrincipal(authHeader string) (Principal, err
 		} else if len(claims.Roles) > 0 {
 			role = claims.Roles[0]
 		}
-		return Principal{Subject: "jwt:" + claims.Subject, Role: role}, nil
+		if claims.Tenant != "" && !tenantPattern.MatchString(claims.Tenant) {
+			return Principal{}, errors.New("token carries a malformed tenant claim")
+		}
+		return Principal{Subject: "jwt:" + claims.Subject, Role: role, Tenant: claims.Tenant}, nil
 	}
 
 	return Principal{}, fmt.Errorf("authentication failed: %w", err)
