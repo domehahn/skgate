@@ -152,3 +152,43 @@ anything. If an upgrade blocks a deployment:
   `environment` `assurance-*`, `pinned_specs`, `runner_keys`, `limits`; needs `--evaluation-authorizer-key-file`, a key distinct from the decision key). `assurance-*` can no longer appear in `environments`.
 * New role `evaluation-issuer` and token `SKGATE_EVALUATION_ISSUER_TOKEN` (distinct from every other token).
 * Existing policies and requests are unchanged. See [EVALUATION_ISSUER.md](EVALUATION_ISSUER.md).
+
+# Migration: WP3 production invariants, Transit keys, tenants, revocation feed
+
+These changes are breaking on purpose.
+
+1. **Production policies need `assurance.require_evaluation`, `require_complete` and `require_tree_digest` set to true.** Without them,
+   `serve|evaluate|reassess --production` refuses to start. `require_evaluation` needs an `evaluation-verifier` key in the trust registry. See
+   [PRODUCTION_INVARIANTS.md](PRODUCTION_INVARIANTS.md).
+
+2. **Production refuses key files (D8).** Replace `--decision-key-file` with:
+
+   ```
+   --decision-key-transit <https addr>
+   --transit-mount
+   --decision-key-transit-key
+   ```
+
+   Replace `--evaluation-authorizer-key-file` with `--evaluation-authorizer-key-transit-key`. Give the token in `SKGATE_TRANSIT_TOKEN` or
+   `--transit-token-file` (mode 0600). Also set `--gate-id`. The Transit key must be `ed25519`. Its public key is the one skrun, skpm and the
+   revocation-feed consumers pin.
+
+3. **Scripted evaluations (D7).** They are now refused in staging and in every environment except a `dev` environment that the policy lists in
+   `assurance.scripted_evaluation_environments: ["dev"]`. Production refuses that switch altogether.
+
+4. **PostgreSQL migrations 5 and 6 run on start.**
+   * Migration 5 adds `tenant` to `revocations`, `quarantines` and `promotions` (default `''`, which means every tenant, as before).
+   * Migration 6 adds `revocation_events`. It is seeded from the records in force at the first feed read or the first change.
+
+   File stores get `revocation_events.ndjson` the same way.
+
+5. **Tenants.** JWTs may carry a `tenant` claim. Such principals are confined to their tenant; see
+   [REVOCATION_FEED.md](REVOCATION_FEED.md#tenant-scoping). A promotion must name the tenant of its decision: `--tenant`, or `tenant` in the body.
+   A tenant-bound principal also evaluates only with `tenant` equal to its claim.
+
+6. **Evaluate response.** It gains three members:
+   * `signed_decision_v1_1`;
+   * `approval_digests`;
+   * `approver_key_ids`.
+
+   A client that decodes the whole response strictly must accept them. The v1 `signed_decision` is unchanged.

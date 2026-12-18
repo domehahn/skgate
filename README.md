@@ -68,9 +68,22 @@ Start the production HTTP admission server:
 
 ```bash
 export SKGATE_API_TOKEN='your-production-bearer-token'
-skgate keygen --out decision.key --pub-out decision.key.pub        # decision key; the .pub file is skrun's --skgate-key-file
-skgate serve --policy examples/production-policy.json --production --decision-key-file decision.key --addr 127.0.0.1:8081 --data-dir ./data
+# decision key and evaluation-authorizer key are ed25519 keys in OpenBao Transit (decision D8); key files are refused in production
+export SKGATE_TRANSIT_TOKEN='...'   # or --transit-token-file (mode 0600)
+skgate serve --policy policy.json --production --gate-id prod-eu-1 \
+  --decision-key-transit https://openbao.internal:8200 --transit-mount transit --decision-key-transit-key skgate-decision \
+  --evaluation-authorizer-key-transit-key skgate-evaluation-authorizer \
+  --addr 127.0.0.1:8081 --data-dir ./data
 ```
+
+The production policy must satisfy [docs/PRODUCTION_INVARIANTS.md](docs/PRODUCTION_INVARIANTS.md). Those invariants include a trust bundle and
+`require_evaluation`, `require_complete` and `require_tree_digest`. `examples/production-policy.json` is a starting point that does not satisfy
+them by itself. Outside production, `skgate keygen --out decision.key --pub-out decision.key.pub` with `--decision-key-file decision.key` still
+works.
+
+The maintainer decisions (D5, D7, D8) are in [docs/DECISIONS.md](docs/DECISIONS.md). The tenant scoping, approval revocation, the signed
+revocation feed (`GET /api/v1/revocations/feed`, verifier `pkg/revfeed`) and offline-decision bundles (`pkg/offline`) are in
+[docs/REVOCATION_FEED.md](docs/REVOCATION_FEED.md).
 
 Every request needs `Authorization: Bearer ...` (no header is a 401 in every mode); `SKGATE_API_TOKEN` (16+ characters) is required to start in every
 mode. A non-production server listens on loopback only unless `--allow-non-loopback` is given. Audit identities (`revoked_by`, `promoted_by`,

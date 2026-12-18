@@ -142,3 +142,31 @@ decision, an unsigned answer, an unreachable skgate: all mean "do not run".
 4. `issued_at` is not in the future (5 min skew), `expires_at` is in the future and at most 7 days (decision) / 1 hour (authorization) away.
 5. `artifact_digest` equals `runtime_policy.artifact_digest` and the digest of the directory about to run; for an authorization also `run_id` equals the run being started and `commands == runtime_policy.allowed_commands`.
 6. For an authorization: consume it at skgate and verify the signed proof (above) **before** anything runs.
+
+## v1.1: production mode and gate identity (`skgate.decision/v1.1`)
+
+Every signed decision (an ALLOW, the only kind that carries `signed_decision`) also carries a second envelope. The response member is
+`signed_decision_v1_1`. It has its own payload type, `application/vnd.skgate.decision.v1.1+json`, and is signed with the same decision key.
+
+The payload contains every v1 member, with the same names and meaning, plus three more:
+
+| member | meaning |
+|---|---|
+| `production` | `true` only when skgate runs with `--production`. An environment *named* production on a non-production gate is `false`. |
+| `gate_id` | the configured identity of the gate (`--gate-id`). It is required in production; a non-production gate without one signs `unnamed-nonproduction-gate`. |
+| `key_custody` | `openbao-transit` in production (D8); `file` or `memory` elsewhere |
+
+`schema_version` is `skgate.decision/v1.1`.
+
+v1 is unchanged. skrun and skpm keep verifying `signed_decision`.
+
+A verifier that must tell a production gate from any other gate uses `contract.VerifyV11`. ADP and skvault are such verifiers (E07-R036).
+With `RequireProduction`, `VerifyV11` refuses three cases:
+
+* `production: false`;
+* a custody other than `openbao-transit`;
+* a gate id outside the allowed list.
+
+A verifier must refuse unknown members. It must also check that the signature's key id matches the public key.
+
+Revocation identifiers that invalidate a decision after issuance are listed in [REVOCATION_FEED.md](REVOCATION_FEED.md).

@@ -104,6 +104,41 @@ paths:
       responses:
         '200':
           description: List of Revocations
+  /api/v1/revocations/feed:
+    get:
+      summary: Signed, hash-chained revocation feed (pkg/revfeed verifies it; any role, not a tenant-bound principal)
+      security:
+        - BearerAuth: []
+      parameters:
+        - {name: since, in: query, required: false, schema: {type: integer, minimum: 0}}
+        - {name: nonce, in: query, required: true, schema: {type: string, minLength: 16, maxLength: 128}}
+      responses:
+        "200": {description: "{head, through, signed_feed}: DSSE application/vnd.skgate.revocation-feed.v1+json signed by the decision key"}
+        "400": {description: Nonce missing or since malformed}
+        "403": {description: Tenant-bound principal}
+        "409": {description: since is beyond the head of the ledger (rollback for the consumer)}
+        "503": {description: No decision key or store unavailable}
+  /api/v1/offline-bundles:
+    post:
+      summary: Signed offline-decision bundle (role authorizer; only with policy.offline)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision_ids, ttl_seconds]
+              properties:
+                decision_ids: {type: array, minItems: 1, maxItems: 100, items: {type: string}}
+                ttl_seconds: {type: integer, minimum: 1, description: "at most policy.offline.max_ttl_seconds"}
+      responses:
+        "201": {description: "{bundle_id, expires_at, signed_bundle}: DSSE application/vnd.skgate.offline-bundle.v1+json"}
+        "400": {description: Invalid request}
+        "403": {description: Offline not enabled, or a decision is not a valid unrevoked ALLOW}
+        "404": {description: Unknown decision (or another tenant's)}
   /api/v1/quarantines:
     post:
       summary: Quarantine Artifact Digest
@@ -254,6 +289,7 @@ components:
         decision_id: { type: string }
         digest: { type: string }
         environment: { type: string }
+        tenant: { type: string, description: "scope (\"\" = every tenant); a tenant-bound caller is forced to its own tenant and refused another (403)" }
         promoted_by: { type: string, readOnly: true, description: "set by the server from the authenticated caller; a request that sends it is a 400" }
         promoted_at: { type: string, format: date-time }
         reason: { type: string }
@@ -265,6 +301,7 @@ components:
         id: { type: string }
         digest: { type: string }
         environment: { type: string }
+        tenant: { type: string, description: "scope (\"\" = every tenant); a tenant-bound caller is forced to its own tenant and refused another (403)" }
         revoked_by: { type: string, readOnly: true, description: "set by the server from the authenticated caller; a request that sends it is a 400" }
         revoked_at: { type: string, format: date-time }
         reason: { type: string }
@@ -276,6 +313,7 @@ components:
         id: { type: string }
         digest: { type: string }
         environment: { type: string }
+        tenant: { type: string, description: "scope (\"\" = every tenant); a tenant-bound caller is forced to its own tenant and refused another (403)" }
         quarantined_by: { type: string }
         quarantined_at: { type: string, format: date-time }
         reason: { type: string }
