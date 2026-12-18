@@ -94,3 +94,13 @@ func TestScriptedEvaluationEnvironmentsIsDevOnly(t *testing.T) {
 		t.Fatalf("production must refuse scripted_evaluation_environments: %v", err)
 	}
 }
+
+func TestOfflinePolicyBounds(t *testing.T) {
+	for ttl, ok := range map[int]bool{59: false, 60: true, MaxOfflineTTLSeconds: true, MaxOfflineTTLSeconds + 1: false} {
+		p := productionReady(t)
+		p.Offline = &OfflinePolicy{MaxTTLSeconds: ttl}
+		if err := p.Validate(); (err == nil) != ok {
+			t.Errorf("max_ttl_seconds %d: %v", ttl, err)
+		}
+	}
+}

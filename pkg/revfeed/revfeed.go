@@ -289,3 +289,18 @@ func Verify(env Envelope, st State, opt Options) (State, Feed, error) {
 	}
 	return next, f, nil
 }
+
+// Fold returns the records in force after events (applied in order from an empty ledger), keyed by record id. skgate uses it to snapshot the
+// revocation state into an offline bundle.
+func Fold(events []Event) map[string]Record {
+	out := map[string]Record{}
+	for _, e := range events {
+		switch e.Action {
+		case ActionRevoke, ActionQuarantine:
+			out[e.RecordID] = Record{Action: e.Action, Identifier: e.Identifier, Environment: e.Environment, Tenant: e.Tenant}
+		case ActionUnquarantine:
+			delete(out, e.RecordID)
+		}
+	}
+	return out
+}

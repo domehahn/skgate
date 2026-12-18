@@ -35,10 +35,21 @@ type Policy struct {
 	Runtime       RuntimePolicy    `json:"runtime"`
 	// Evaluation switches this skgate into assurance mode for evaluation runs (docs/EVALUATION_ISSUER.md). Absent: the evaluation endpoints are off.
 	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
+	// Offline enables signed offline-decision bundles (pkg/offline, E06-R026). Absent: skgate issues none, and a consumer must not act offline.
+	Offline *OfflinePolicy `json:"offline,omitempty"`
 
 	// registryApplied is set by WithRegistryKeys: the keys of this policy value came from a verified trust registry, not from the file.
 	registryApplied bool
 }
+
+// OfflinePolicy is the explicit, time-bound permission to act on admission decisions without reaching the gate.
+type OfflinePolicy struct {
+	// MaxTTLSeconds is the longest an offline bundle may be valid: 60 .. 604800 (7 days). A bundle never outlives a decision it carries.
+	MaxTTLSeconds int `json:"max_ttl_seconds"`
+}
+
+// MaxOfflineTTLSeconds is the ceiling of offline.max_ttl_seconds (pkg/offline.MaxLifetime).
+const MaxOfflineTTLSeconds = 7 * 24 * 3600
 
 // EvaluationPolicy configures the Evaluation Authorization issuer (assurance mode): skgate, as the assurance authority, signs the twin Evaluation
 // Authorizations skeval and skrun consume (skeval docs/EVALUATION_AUTHORIZATION.md). It issues NO execution authorization and no decision. Nothing here
@@ -277,6 +288,9 @@ func (p Policy) Validate() error {
 	}
 	if p.Assurance.Provider == "" {
 		return fmt.Errorf("assurance.provider is required")
+	}
+	if p.Offline != nil && (p.Offline.MaxTTLSeconds < 60 || p.Offline.MaxTTLSeconds > MaxOfflineTTLSeconds) {
+		return fmt.Errorf("offline.max_ttl_seconds must be between 60 and %d", MaxOfflineTTLSeconds)
 	}
 	if _, err := semver.Parse(p.Assurance.MinimumVersion); err != nil {
 		return fmt.Errorf("assurance.minimum_version: %w", err)

@@ -98,6 +98,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/revocations", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.getRevocations)))
 	// the signed, hash-chained revocation feed for skvault, skwatch, skrun, skpm and ADP (pkg/revfeed verifies it)
 	mux.Handle("GET /api/v1/revocations/feed", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.revocationFeed)))
+	// signed offline-decision bundles (pkg/offline), only when policy.offline is set
+	mux.Handle("POST /api/v1/offline-bundles", s.requireRole(auth.RoleAuthorizer, http.HandlerFunc(s.issueOfflineBundle)))
 
 	mux.Handle("POST /api/v1/quarantines", s.requireRole(auth.RoleSecurityReviewer, http.HandlerFunc(s.quarantine)))
 	mux.Handle("GET /api/v1/quarantines", s.requireRole(auth.RoleViewer, http.HandlerFunc(s.getQuarantines)))
