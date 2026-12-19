@@ -12,6 +12,7 @@ import (
 
 	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/fsutil"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/testutil"
 )
@@ -63,7 +64,7 @@ func newRealFixture(t *testing.T, requireComplete bool) realFixture {
 	}
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	f := filepath.Join(t.TempDir(), "k")
-	_ = os.WriteFile(f, []byte(hex.EncodeToString(sk)), 0o600)
+	_ = fsutil.WritePrivateFile(f, []byte(hex.EncodeToString(sk)))
 	signer, err := contract.LoadSigner(f, "")
 	if err != nil {
 		t.Fatal(err)

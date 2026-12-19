@@ -51,7 +51,7 @@ environment named `dev` that the policy explicitly opts in. Staging refuses scri
 * `cmd/skgate/keys.go`, with these flags:
   * `--decision-key-transit <addr>`, `--transit-mount`, `--decision-key-transit-key`;
   * `--evaluation-authorizer-key-transit-key`;
-  * `--transit-token-file` (must be mode 0600) or `SKGATE_TRANSIT_TOKEN`;
+  * `--transit-token-file` (must be mode 0600; on Windows an owner-only ACL) or `SKGATE_TRANSIT_TOKEN`;
   * `--transit-ca-file`.
 * `cmd/skgate/main.go`, which enforces the following for `serve`, `evaluate` and `reassess`:
   * with `--production`, `--decision-key-file` and `--evaluation-authorizer-key-file` are refused before any key is read;

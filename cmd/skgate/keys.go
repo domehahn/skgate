@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/contract"
+	"github.com/domehahn/skgate/internal/fsutil"
 )
 
 // signerFlags select where the decision key (and the evaluation-authorizer key) lives: a hex key file (non-production only, decision D8) or an
@@ -60,12 +61,8 @@ func (f signerFlags) transitClient() (*http.Client, error) {
 
 func (f signerFlags) transitToken() (string, error) {
 	if f.transitTokenFile != "" {
-		st, err := os.Stat(f.transitTokenFile)
-		if err != nil {
-			return "", fmt.Errorf("--transit-token-file: %w", err)
-		}
-		if st.Mode().Perm()&0o077 != 0 {
-			return "", fmt.Errorf("--transit-token-file %s must not be readable by group or others (mode %o)", f.transitTokenFile, st.Mode().Perm())
+		if err := fsutil.CheckPrivate(f.transitTokenFile); err != nil {
+			return "", fmt.Errorf("--transit-token-file %s %w", f.transitTokenFile, err)
 		}
 		b, err := os.ReadFile(f.transitTokenFile)
 		if err != nil {

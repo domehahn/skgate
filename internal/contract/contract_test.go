@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/domehahn/skgate/internal/fsutil"
+	"github.com/domehahn/skgate/internal/fsutil/fsutiltest"
 )
 
 var now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -71,17 +73,20 @@ func TestLoadSignerRefusesLooseModesAndBadKeys(t *testing.T) {
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	dir := t.TempDir()
 	f := filepath.Join(dir, "k")
-	if err := os.WriteFile(f, []byte(hex.EncodeToString(sk)), 0o644); err != nil {
+	if err := fsutil.WritePrivateFile(f, []byte(hex.EncodeToString(sk))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSigner(f, ""); err != nil {
+		t.Errorf("owner-only key refused: %v", err)
+	}
+	// widened the way an operator would on this platform: chmod 644 on unix, an Everyone-read ACE on Windows
+	if err := fsutiltest.GrantOthersRead(f); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadSigner(f, ""); err == nil {
-		t.Error("world-readable key accepted")
+		t.Error("key readable by others accepted")
 	}
-	_ = os.Chmod(f, 0o600)
-	if _, err := LoadSigner(f, ""); err != nil {
-		t.Error(err)
-	}
-	_ = os.WriteFile(filepath.Join(dir, "short"), []byte("abcd"), 0o600)
+	_ = fsutil.WritePrivateFile(filepath.Join(dir, "short"), []byte("abcd"))
 	if _, err := LoadSigner(filepath.Join(dir, "short"), ""); err == nil {
 		t.Error("short key accepted")
 	}

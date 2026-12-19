@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased: Windows support for the file store and key custody
+
+* The file store's cross-process lock is real on Windows: `LockFileEx` on `.store.lock` (via `golang.org/x/sys/windows`, the one new
+  dependency, maintained by the Go project, pure Go, no cgo). It previously refused every write there. Other non-unix platforms still refuse.
+* Key-file privacy per platform (`internal/fsutil`): on unix, unchanged and strict (no group or other mode bits). On Windows, which has no 0600
+  mode, the file's DACL is checked: only the owner, the current user, SYSTEM and BUILTIN\Administrators may hold an allow entry; a NULL DACL,
+  any other principal or an ACE type that is not understood is refused. `skgate keygen` creates the key with a protected owner-and-SYSTEM DACL
+  at creation time. Applies to `--key-file`, `--evaluation-key-file` and `--transit-token-file`.
+* Directory fsync after a rename stays a real fsync on unix. On Windows a directory cannot be fsynced, so the step only checks that the
+  directory exists. The file itself is still fsynced before the rename, so a crash can lose the rename but never leave a torn file.
+  Durability of the rename then depends on NTFS metadata journaling, which is a weaker guarantee than on unix.
+
 ## Unreleased: E07, complete evidence at admission and continuous trust on policy change
 
 * **breaking.** Production additionally requires `assurance.require_sbom`, `signatures.required` and `provenance.required`: a valid evidence

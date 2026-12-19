@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/domehahn/skgate/internal/fsutil"
 	"github.com/domehahn/skgate/internal/testutil/transitstub"
 )
 
@@ -150,7 +151,7 @@ func TestSignerCustody(t *testing.T) {
 	}
 	_, sk, _ := ed25519.GenerateKey(nil)
 	f := t.TempDir() + "/k"
-	if err := os.WriteFile(f, []byte(hex.EncodeToString(sk)), 0o600); err != nil {
+	if err := fsutil.WritePrivateFile(f, []byte(hex.EncodeToString(sk))); err != nil {
 		t.Fatal(err)
 	}
 	s, err := LoadSigner(f, "")
