@@ -18,6 +18,7 @@ import (
 	"github.com/domehahn/skgate/internal/auth"
 	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/fsutil"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 	"github.com/domehahn/skgate/internal/testutil"
@@ -39,7 +40,7 @@ func newServer(t *testing.T, production bool) (*Server, ed25519.PrivateKey, *con
 	}
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	keyFile := filepath.Join(t.TempDir(), "k")
-	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(sk)), 0o600); err != nil {
+	if err := fsutil.WritePrivateFile(keyFile, []byte(hex.EncodeToString(sk))); err != nil {
 		t.Fatal(err)
 	}
 	signer, err := contract.LoadSigner(keyFile, "")

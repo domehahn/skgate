@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/domehahn/skgate/internal/fsutil"
 	"github.com/domehahn/skgate/internal/trustbundle"
 	"io"
 	"io/fs"
@@ -704,7 +705,7 @@ const minTokenLength = 16
 
 func runKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
-	priv := fs.String("out", "", "file for the hex Ed25519 private key (mode 0600, must not exist)")
+	priv := fs.String("out", "", "file for the hex Ed25519 private key (owner-only: mode 0600 on unix, an owner-only DACL on Windows; must not exist)")
 	pub := fs.String("pub-out", "", "file for the hex public key (what skrun --skgate-key-file holds)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -716,7 +717,7 @@ func runKeygen(args []string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(*priv, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := fsutil.CreatePrivate(*priv) // 0600 on unix, an owner-only protected DACL on Windows; never overwrites
 	if err != nil {
 		return err
 	}

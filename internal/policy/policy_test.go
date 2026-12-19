@@ -14,7 +14,8 @@ func basePolicy(t *testing.T) (Policy, attestation.TrustedKey) {
 
 // withProductionInvariants sets the assurance switches every production policy must carry (ValidateProduction refuses a policy without them).
 func withProductionInvariants(p Policy) Policy {
-	p.Assurance.RequireEvaluation, p.Assurance.RequireComplete, p.Assurance.RequireTreeDigest = true, true, true
+	p.Assurance.RequireEvaluation, p.Assurance.RequireComplete, p.Assurance.RequireTreeDigest, p.Assurance.RequireSBOM = true, true, true, true
+	p.Signatures.Required, p.Provenance.Required = true, true
 	return p
 }
 

@@ -10,17 +10,11 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/admission"
+	"github.com/domehahn/skgate/internal/fsutil"
 )
 
-// syncDir makes a file creation / rename durable.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
+// syncDir makes a file creation / rename durable (a real directory fsync on unix; see fsutil.SyncDir for Windows).
+func syncDir(dir string) error { return fsutil.SyncDir(dir) }
 
 // rewriteNDJSON atomically replaces path: write a temp file in the same directory, fsync, rename, fsync the directory. A crash leaves either the
 // old or the new file, never a truncated one (the previous remove-then-append could lose every quarantine on a crash, which fails open).

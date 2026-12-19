@@ -3,8 +3,12 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/domehahn/skgate/internal/contract"
+	"github.com/domehahn/skgate/internal/fsutil"
 )
 
 func TestCLIVersion(t *testing.T) {
@@ -197,8 +201,17 @@ func TestKeygenAndReassessNeverInventEvidence(t *testing.T) {
 	if err := run([]string{"keygen", "--out", priv, "--pub-out", pub}); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := os.Stat(priv); st.Mode().Perm() != 0o600 {
-		t.Fatalf("private key mode %o", st.Mode().Perm())
+	// owner-only on every platform: exactly mode 0600 on unix, an owner-only DACL on Windows (there is no mode to check there)
+	if err := fsutil.CheckPrivate(priv); err != nil {
+		t.Fatalf("keygen wrote a private key others can read: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if st, _ := os.Stat(priv); st.Mode().Perm() != 0o600 {
+			t.Fatalf("private key mode %o", st.Mode().Perm())
+		}
+	}
+	if _, err := contract.LoadSigner(priv, ""); err != nil {
+		t.Fatalf("keygen's key does not load: %v", err)
 	}
 	if err := run([]string{"keygen", "--out", priv, "--pub-out", pub}); err == nil {
 		t.Fatal("keygen overwrote an existing key")

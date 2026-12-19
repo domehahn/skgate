@@ -179,6 +179,10 @@ type AssurancePolicy struct {
 	// model) counts as admission evidence. Decision D7: only an explicitly configured development environment named "dev" may be listed; every other
 	// environment (staging included) refuses a scripted evaluation with SKGATE-EVALUATION-SCRIPTED-ONLY, and production refuses a policy that lists any.
 	ScriptedEvaluationEnvironments []string `json:"scripted_evaluation_environments,omitempty"`
+	// RequireSBOM refuses signed evidence that carries no per-skill bill of materials (skil `sbom` member, format skil.skill-bom/v1) bound to the
+	// package digest and to the signed subject.tree_digest. An SBOM that is present is always verified (bound, sorted, bom_digest recomputed), with
+	// or without this switch; the switch makes its absence a denial. Production requires it (docs/PRODUCTION_INVARIANTS.md).
+	RequireSBOM bool `json:"require_sbom,omitempty"`
 }
 
 // ScriptedEvaluationEnvironment is the one environment name decision D7 allows in assurance.scripted_evaluation_environments.
@@ -550,8 +554,8 @@ func (p Policy) ValidateProduction() error {
 	return nil
 }
 
-// MissingProductionInvariants lists the assurance switches a production policy must set and this one does not (assurance.require_evaluation,
-// assurance.require_complete, assurance.require_tree_digest). Empty means all are set.
+// MissingProductionInvariants lists the switches a production policy must set and this one does not (assurance.require_evaluation,
+// assurance.require_complete, assurance.require_tree_digest, assurance.require_sbom, signatures.required, provenance.required). Empty means all are set.
 func (p Policy) MissingProductionInvariants() []string {
 	var missing []string
 	if !p.Assurance.RequireEvaluation {
@@ -562,6 +566,17 @@ func (p Policy) MissingProductionInvariants() []string {
 	}
 	if !p.Assurance.RequireTreeDigest {
 		missing = append(missing, "assurance.require_tree_digest=true")
+	}
+	if !p.Assurance.RequireSBOM {
+		missing = append(missing, "assurance.require_sbom=true")
+	}
+	// A valid evidence signature alone is never enough for a production ALLOW: the provenance (in-toto statement of a builder key about this
+	// digest) and the artifact signature check are mandatory too.
+	if !p.Signatures.Required {
+		missing = append(missing, "signatures.required=true")
+	}
+	if !p.Provenance.Required {
+		missing = append(missing, "provenance.required=true")
 	}
 	return missing
 }

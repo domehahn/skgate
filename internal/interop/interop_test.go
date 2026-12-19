@@ -11,7 +11,6 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +21,7 @@ import (
 	"github.com/domehahn/skgate/internal/auth"
 	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/fsutil"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 	"github.com/domehahn/skgate/internal/testutil"
@@ -32,7 +32,7 @@ func writeDecisionKey(t *testing.T) string {
 	t.Helper()
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	p := filepath.Join(t.TempDir(), "decision.key")
-	if err := os.WriteFile(p, []byte(hex.EncodeToString(sk)+"\n"), 0o600); err != nil {
+	if err := fsutil.WritePrivateFile(p, []byte(hex.EncodeToString(sk)+"\n")); err != nil {
 		t.Fatal(err)
 	}
 	return p

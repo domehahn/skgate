@@ -170,7 +170,7 @@ These changes are breaking on purpose.
    ```
 
    Replace `--evaluation-authorizer-key-file` with `--evaluation-authorizer-key-transit-key`. Give the token in `SKGATE_TRANSIT_TOKEN` or
-   `--transit-token-file` (mode 0600). Also set `--gate-id`. The Transit key must be `ed25519`. Its public key is the one skrun, skpm and the
+   `--transit-token-file` (mode 0600; on Windows an owner-only ACL). Also set `--gate-id`. The Transit key must be `ed25519`. Its public key is the one skrun, skpm and the
    revocation-feed consumers pin.
 
 3. **Scripted evaluations (D7).** They are now refused in staging and in every environment except a `dev` environment that the policy lists in

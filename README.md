@@ -69,7 +69,7 @@ Start the production HTTP admission server:
 ```bash
 export SKGATE_API_TOKEN='your-production-bearer-token'
 # decision key and evaluation-authorizer key are ed25519 keys in OpenBao Transit (decision D8); key files are refused in production
-export SKGATE_TRANSIT_TOKEN='...'   # or --transit-token-file (mode 0600)
+export SKGATE_TRANSIT_TOKEN='...'   # or --transit-token-file (mode 0600; on Windows an owner-only ACL)
 skgate serve --policy policy.json --production --gate-id prod-eu-1 \
   --decision-key-transit https://openbao.internal:8200 --transit-mount transit --decision-key-transit-key skgate-decision \
   --evaluation-authorizer-key-transit-key skgate-evaluation-authorizer \

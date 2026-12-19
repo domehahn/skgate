@@ -17,6 +17,7 @@ import (
 	"github.com/domehahn/skgate/internal/auth"
 	"github.com/domehahn/skgate/internal/contract"
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/fsutil"
 	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 	"github.com/domehahn/skgate/internal/testutil"
@@ -42,7 +43,7 @@ type evalFixture struct {
 func newSigner(t *testing.T) *contract.Signer {
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	f := filepath.Join(t.TempDir(), "k")
-	if err := os.WriteFile(f, []byte(hex.EncodeToString(sk)), 0o600); err != nil {
+	if err := fsutil.WritePrivateFile(f, []byte(hex.EncodeToString(sk))); err != nil {
 		t.Fatal(err)
 	}
 	sg, err := contract.LoadSigner(f, "")

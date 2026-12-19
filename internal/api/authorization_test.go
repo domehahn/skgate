@@ -356,3 +356,49 @@ func TestAuthorizationPayloadIsStrict(t *testing.T) {
 		t.Fatalf("%+v", p)
 	}
 }
+
+// Continuous trust (E07): a policy change supersedes every decision made under the previous revision. The signed status says policy-superseded,
+// consume refuses the outstanding authorization, and the monitor role (security-reviewer, skwatch) may read the signed status but not consume.
+func TestAPolicyChangeSupersedesDecisionsAtStatusAndConsume(t *testing.T) {
+	f := newAuthFixture(t)
+	out, _ := f.issueOK(t, "run-ps")
+	nonce := "nonce-0123456789abcdef"
+	status := func(tok string) (int, contract.StatusPayload) {
+		rr := do(f.s, "GET", "/api/v1/decisions/"+f.dec.DecisionID+"/status?nonce="+nonce, tok, nil)
+		var m struct {
+			Signed attestation.DSSEEnvelope `json:"signed_status"`
+		}
+		_ = json.Unmarshal(rr.Body.Bytes(), &m)
+		var p contract.StatusPayload
+		if rr.Code == 200 {
+			if err := contract.VerifyEnvelope(m.Signed, contract.StatusPayloadType, f.signer.PublicKey(), &p); err != nil {
+				t.Fatalf("status signature: %v", err)
+			}
+		}
+		return rr.Code, p
+	}
+	f.s.authenticator.RegisterAPIToken("reviewer-token-0123456789", auth.RoleSecurityReviewer)
+	if code, p := status("reviewer-token-0123456789"); code != 200 || !p.Valid || p.Status != "valid" {
+		t.Fatalf("the monitor role reads a valid status: %d %+v", code, p)
+	}
+	if code, _ := f.consume(out.AuthorizationID, cbody("run-ps", attempt1), "reviewer-token-0123456789"); code != 403 {
+		t.Fatalf("the monitor role consumed an authorization: %d", code)
+	}
+	f.s.evaluator.Policy.Runtime.TimeoutSeconds++ // the policy revision changes after admission and issuance
+	for _, tok := range []string{runnerTok, "reviewer-token-0123456789"} {
+		if code, p := status(tok); code != 200 || p.Valid || p.Status != StatusPolicySuperseded {
+			t.Fatalf("after the policy change: %d %+v", code, p)
+		}
+	}
+	if code, m := f.consume(out.AuthorizationID, cbody("run-ps", attempt1), runnerTok); code != 409 || m["error"].(map[string]any)["code"] != "SKGATE-POLICY-CHANGED" {
+		t.Fatalf("consume under a superseded policy: %d %v", code, m)
+	}
+	// back to the admitted revision: valid again (the digest, not a flag, decides)
+	f.s.evaluator.Policy.Runtime.TimeoutSeconds--
+	if code, p := status(runnerTok); code != 200 || !p.Valid {
+		t.Fatalf("restored policy: %d %+v", code, p)
+	}
+	if code, m := f.consume(out.AuthorizationID, cbody("run-ps", attempt1), runnerTok); code != 200 {
+		t.Fatalf("consume under the admitted policy: %d %v", code, m)
+	}
+}

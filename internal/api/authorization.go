@@ -237,9 +237,19 @@ func (s *Server) consumeAuthorization(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 503, "SKGATE-DECISIONS-UNAVAILABLE", "cannot read the decision behind the authorization")
 			return
 		}
-		if found {
-			extra = evidenceRevocationIDs(d)
+		switch {
+		case !found:
+			// an execution authorization is only as good as the admission decision behind it: without that decision nothing is consumed
+			writeErr(w, 409, "SKGATE-DECISION-UNKNOWN", "the admission decision behind this authorization is unknown: nothing is consumed")
+			return
+		case d.Decision != admission.Allow || !now.Before(d.ExpiresAt):
+			writeErr(w, 403, "SKGATE-DECISION-NOT-VALID", "the admission decision behind this authorization is not a valid ALLOW any more")
+			return
+		case d.PolicyDigest != admission.PolicyDigest(s.evaluator.Policy):
+			writeErr(w, 409, "SKGATE-POLICY-CHANGED", "the policy changed since the admission decision: re-evaluate the artifact before running it")
+			return
 		}
+		extra = evidenceRevocationIDs(d)
 	}
 	res, err := s.store.ConsumeAuthorization(store.ConsumeInput{ExtraRevocationIDs: extra,
 		AuthorizationID: r.PathValue("id"), RunID: in.RunID, AttemptID: in.AttemptID, ArtifactDigest: in.ArtifactDigest, Environment: in.Environment,
