@@ -302,7 +302,21 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			default:
 				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
 			}
+			// The evaluation must be of a REVIEWED specification: a production gate counts only a Verified Evaluation whose (spec, suite) digest pair is
+			// pinned in policy.evaluation.pinned_specs. A passing run of some other (e.g. trivial) specification proves nothing about this policy version.
+			if derr == nil && productionGate && !specPinned(e.Policy.Evaluation, res) {
+				d.EvaluationCheck, d.EvaluationRecordDigest = res.Check, res.RecordDigest
+				deny("SKGATE-EVALUATION-SPEC-NOT-PINNED", "the verified evaluation ran specification "+res.SpecDigest+" (suite "+res.SuiteDigest+"), which is not pinned in policy evaluation.pinned_specs")
+			}
 		}
+	}
+	// require_complete counts only a DERIVED completeness: evidence without the skil pipeline members (checks, findings, pipeline profile) states
+	// `complete` without anything skgate can re-check, so it never satisfies require_complete (and production always requires it).
+	if a.Signed && !a.SemanticallyChecked && (e.Policy.Assurance.RequireComplete || e.Production) {
+		deny("SKGATE-EVIDENCE-PIPELINE-REQUIRED", "the signed evidence carries no skil evidence-pipeline members (checks, findings, pipeline profile): its completeness cannot be re-derived, so it cannot satisfy require_complete")
+	}
+	if e.Policy.Assurance.RequireSBOM && a.SBOMDigest == "" {
+		deny("SKGATE-EVIDENCE-SBOM-MISSING", "policy requires the signed evidence to carry a per-skill SBOM (skil sbom member, format "+SkillBOMFormat+") bound to the package and tree digest")
 	}
 	if e.Policy.Assurance.RequireTreeDigest && a.TreeDigest == "" {
 		deny("SKGATE-EVIDENCE-TREE-DIGEST-MISSING", "policy requires the signed evidence to carry subject.tree_digest (the digest of the unpacked package skrun binds)")
@@ -542,6 +556,17 @@ func evaluationRevoked(e Evaluator, res EvaluationResult, env, tenant string) bo
 		}
 	}
 	return false
+}
+
+// specPinned reports whether the (spec, suite) digest pair of a verified evaluation is one of the policy's pinned, reviewed specifications. A policy
+// without an evaluation block pins nothing (fail closed).
+func specPinned(ev *policy.EvaluationPolicy, res EvaluationResult) bool {
+	if ev == nil || res.SpecDigest == "" || res.SuiteDigest == "" {
+		return false
+	}
+	return slices.ContainsFunc(ev.PinnedSpecs, func(ps policy.PinnedSpec) bool {
+		return ps.SpecDigest == res.SpecDigest && ps.SuiteDigest == res.SuiteDigest
+	})
 }
 
 // adpHarnessProductionDenials applies the model-call attestation rules (agentic-delivery-platform docs/architecture/model-call-attestation.md,

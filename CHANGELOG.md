@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: E07, complete evidence at admission and continuous trust on policy change
+
+* **breaking.** Production additionally requires `assurance.require_sbom`, `signatures.required` and `provenance.required`: a valid evidence
+  signature alone never admits. `require_sbom` requires the signed skil SBOM (`skil.skill-bom/v1`) bound to package and tree digest; a present
+  SBOM is verified in every mode (`bom_digest` recomputed as skil computes it; pinned against real skil 366de44 output).
+* **breaking.** `require_complete` (and every `--production` server) counts only a completeness skgate re-derived from the skil pipeline
+  members: evidence without them is `SKGATE-EVIDENCE-PIPELINE-REQUIRED`.
+* **breaking.** A production gate counts a Verified Evaluation only of a `(spec_digest, suite_digest)` pinned in `evaluation.pinned_specs`
+  (`SKGATE-EVALUATION-SPEC-NOT-PINNED`); `suite_digest` is now required in a Verified Evaluation.
+* Continuous trust: a decision made under another policy digest has the signed status `policy-superseded`; consume refuses it
+  (`409 SKGATE-POLICY-CHANGED`) and also refuses an authorization whose decision is unknown, expired or not an ALLOW.
+* The signed decision status is readable by the security-reviewer role (the skwatch monitor) as well as by the runner.
+
 ## Unreleased: WP3, production invariants and plumbing
 
 Breaking changes are marked **breaking**. Upgrade steps are in [docs/MIGRATION.md](docs/MIGRATION.md).

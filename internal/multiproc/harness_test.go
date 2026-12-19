@@ -190,6 +190,7 @@ type fixture struct {
 	bundle, rootKeyFile string
 	decID               string // an ALLOW decision, evaluated once and stored in the database
 	digest              string
+	builderPriv         ed25519.PrivateKey
 }
 
 // proc is one skgate serve --production OS process.
@@ -300,14 +301,16 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	fx := &fixture{dir: dir, digest: dg}
 	evPriv, evKey := testutil.Key(t, "evidence-key")
 	vePriv, veKey := testutil.KeyFor(t, "ve-key", attestation.PurposeEvaluationVerifier)
+	bPriv, bKey := testutil.KeyFor(t, "builder-key", attestation.PurposeBuilder)
+	fx.builderPriv = bPriv
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "mp", "environments": []string{"production"},
 		// every production invariant (require_evaluation, require_complete, require_tree_digest): production refuses a policy without them
 		"assurance":    testutil.ProductionAssurance(),
 		"evaluation":   testutil.ProductionEvaluationPolicy(),
-		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
+		"signatures":   testutil.ProductionSignatures(),
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
-		"provenance":   map[string]any{"required": false},
+		"provenance":   testutil.ProductionProvenance(),
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime":      map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 30, "max_output_bytes": 4096},
 	}
@@ -318,7 +321,7 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 	}
 	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
 	env, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-		TrustedKeys: []attestation.TrustedKey{evKey, veKey}})
+		TrustedKeys: []attestation.TrustedKey{evKey, veKey, bKey}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +365,8 @@ func (fx *fixture) evidence(t *testing.T, evPriv, vePriv ed25519.PrivateKey) {
 	env := testutil.Sign(ev, evPriv, "evidence-key")
 	ve := testutil.SignEvaluation(testutil.ProductionEvaluation(fx.digest, mpTree, time.Now(), "ve-key"), vePriv, "ve-key")
 	body := map[string]any{"subject": map[string]any{"name": "mp", "version": "1.0.0", "digest": fx.digest}, "environment": "production",
-		"evidence": map[string]any{"subject_digest": fx.digest, "security_evidence": env, "verified_evaluation": ve}}
+		"evidence": map[string]any{"subject_digest": fx.digest, "security_evidence": env, "verified_evaluation": ve,
+			"dsse_envelope": testutil.Provenance(fx.digest, fx.builderPriv, "builder-key")}}
 	evidenceBody, _ = json.Marshal(body)
 }
 

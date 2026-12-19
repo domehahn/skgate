@@ -149,6 +149,7 @@ type EvaluationResult struct {
 	Check           string
 	RecordDigest    string
 	SpecDigest      string
+	SuiteDigest     string
 	AuthorizationID string
 	Bridge          string
 	HarnessAdapter  string
@@ -239,8 +240,8 @@ func DeriveEvaluation(v *attestation.Verifier, env attestation.DSSEEnvelope, p p
 	if ev.ExecutedAllRequired && (ev.Counts.Required <= 0 || ev.Counts.Executed < ev.Counts.Required) {
 		return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("executed_all_required=true contradicts the counts (no required case, or fewer executed than required)")
 	}
-	if ev.RecordDigest == "" || ev.SpecDigest == "" || ev.AuthorizationID == "" {
-		return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("record_digest, spec_digest and authorization_id are required")
+	if ev.RecordDigest == "" || ev.SpecDigest == "" || ev.SuiteDigest == "" || ev.AuthorizationID == "" {
+		return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("record_digest, spec_digest, suite_digest and authorization_id are required")
 	}
 	if ev.DriverDigest != "" && digest.ValidateSHA256(ev.DriverDigest) != nil {
 		return EvaluationResult{}, "SKGATE-EVALUATION-PAYLOAD-INVALID", errors.New("driver_digest must be sha256:<64 hex> or empty")
@@ -257,6 +258,7 @@ func DeriveEvaluation(v *attestation.Verifier, env attestation.DSSEEnvelope, p p
 		Check:           EvaluationCheck(ev.ExecutedAllRequired, ev.CoverageSufficient, ev.Passed),
 		RecordDigest:    ev.RecordDigest,
 		SpecDigest:      ev.SpecDigest,
+		SuiteDigest:     ev.SuiteDigest,
 		AuthorizationID: ev.AuthorizationID,
 		Bridge:          ev.IsolationBridge,
 		HarnessAdapter:  ev.HarnessAdapter,

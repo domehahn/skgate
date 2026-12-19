@@ -30,12 +30,13 @@ func newProdSetup(t *testing.T) prodSetup {
 	dir := t.TempDir()
 	evPriv, evKey := testutil.Key(t, "evidence-key")
 	vePriv, veKey := testutil.KeyFor(t, "ve-key", attestation.PurposeEvaluationVerifier)
+	bPriv, bKey := testutil.KeyFor(t, "builder-key", attestation.PurposeBuilder)
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "prod", "environments": []string{"production"},
 		"assurance": testutil.ProductionAssurance(), "evaluation": testutil.ProductionEvaluationPolicy(),
-		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
+		"signatures":   testutil.ProductionSignatures(),
 		"capabilities": map[string]any{"deny": []string{}, "approval_required": []string{}},
-		"provenance":   map[string]any{"required": false}, "risk": map[string]any{"maximum": "medium"},
+		"provenance":   testutil.ProductionProvenance(), "risk": map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo"}, "allowed_secrets": []string{}, "timeout_seconds": 30, "max_output_bytes": 4096},
 	}
 	s := prodSetup{dir: dir, policy: filepath.Join(dir, "policy.json"), bundle: filepath.Join(dir, "bundle.json"), root: filepath.Join(dir, "root.pub"), input: filepath.Join(dir, "in.json")}
@@ -43,7 +44,7 @@ func newProdSetup(t *testing.T) prodSetup {
 	_ = os.WriteFile(s.policy, b, 0o600)
 	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
 	env, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-		TrustedKeys: []attestation.TrustedKey{evKey, veKey}})
+		TrustedKeys: []attestation.TrustedKey{evKey, veKey, bKey}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,8 @@ func newProdSetup(t *testing.T) prodSetup {
 	ev.Subject.TreeDigest = tree
 	ve := testutil.SignEvaluation(testutil.ProductionEvaluation(dg, tree, time.Now(), "ve-key"), vePriv, "ve-key")
 	req := map[string]any{"subject": map[string]any{"name": "s", "version": "1.0.0", "digest": dg}, "environment": "production",
-		"evidence": map[string]any{"subject_digest": dg, "security_evidence": testutil.Sign(ev, evPriv, "evidence-key"), "verified_evaluation": ve}}
+		"evidence": map[string]any{"subject_digest": dg, "security_evidence": testutil.Sign(ev, evPriv, "evidence-key"), "verified_evaluation": ve,
+			"dsse_envelope": testutil.Provenance(dg, bPriv, "builder-key")}}
 	rb, _ := json.Marshal(req)
 	_ = os.WriteFile(s.input, rb, 0o600)
 	return s
