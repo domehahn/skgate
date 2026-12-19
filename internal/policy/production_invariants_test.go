@@ -29,6 +29,9 @@ func TestProductionRefusesEachMissingInvariant(t *testing.T) {
 		"assurance.require_evaluation":  func(p *Policy) { p.Assurance.RequireEvaluation = false },
 		"assurance.require_complete":    func(p *Policy) { p.Assurance.RequireComplete = false },
 		"assurance.require_tree_digest": func(p *Policy) { p.Assurance.RequireTreeDigest = false },
+		"assurance.require_sbom":        func(p *Policy) { p.Assurance.RequireSBOM = false },
+		"signatures.required":           func(p *Policy) { p.Signatures.Required = false },
+		"provenance.required":           func(p *Policy) { p.Provenance.Required = false },
 	} {
 		p := productionReady(t)
 		drop(&p)
@@ -36,7 +39,8 @@ func TestProductionRefusesEachMissingInvariant(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), name+"=true") {
 			t.Errorf("%s=false: production must refuse and name it: %v", name, err)
 		}
-		for other := range map[string]bool{"assurance.require_evaluation": true, "assurance.require_complete": true, "assurance.require_tree_digest": true} {
+		for other := range map[string]bool{"assurance.require_evaluation": true, "assurance.require_complete": true, "assurance.require_tree_digest": true,
+			"assurance.require_sbom": true, "signatures.required": true, "provenance.required": true} {
 			if other != name && err != nil && strings.Contains(err.Error(), other+"=true") {
 				t.Errorf("%s=false: the error also names %s, which is set: %v", name, other, err)
 			}
@@ -45,11 +49,12 @@ func TestProductionRefusesEachMissingInvariant(t *testing.T) {
 			t.Errorf("%s=false is still a valid NON-production policy: %v", name, err)
 		}
 	}
-	// all three missing: all three are named
+	// all missing: all are named
 	p := productionReady(t)
 	p.Assurance = AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0"}
+	p.Signatures.Required, p.Provenance.Required = false, false
 	err := p.ValidateProduction()
-	for _, n := range []string{"require_evaluation", "require_complete", "require_tree_digest"} {
+	for _, n := range []string{"require_evaluation", "require_complete", "require_tree_digest", "require_sbom", "signatures.required", "provenance.required"} {
 		if err == nil || !strings.Contains(err.Error(), n) {
 			t.Errorf("all missing: %s not named: %v", n, err)
 		}

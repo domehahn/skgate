@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/fsutil"
 )
 
 const (
@@ -145,15 +146,8 @@ func NewSignerFrom(k KeySigner, issuer string) (*Signer, error) {
 // LoadSigner reads a hex-encoded Ed25519 private key (64-byte key or 32-byte seed). The file must not be accessible to group or others.
 // The signer's custody is CustodyFile: production mode refuses it (decision D8).
 func LoadSigner(path, issuer string) (*Signer, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("decision key: %w", err)
-	}
-	if !st.Mode().IsRegular() {
-		return nil, errors.New("decision key: not a regular file")
-	}
-	if st.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("decision key %s must not be readable by group or others (mode %o); use chmod 600", path, st.Mode().Perm())
+	if err := fsutil.CheckPrivate(path); err != nil {
+		return nil, fmt.Errorf("decision key %s %w", path, err)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {

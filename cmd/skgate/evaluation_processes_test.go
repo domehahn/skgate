@@ -141,10 +141,12 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	}
 	_, ek := testutil.Key(t, "ev-1")
 	_, vk := testutil.KeyFor(t, "ve-1", attestation.PurposeEvaluationVerifier) // production requires require_evaluation, which needs a verifier key
+	_, bk := testutil.KeyFor(t, "builder-1", attestation.PurposeBuilder)       // and provenance.required, which needs a builder key
 	p := policy.Policy{
 		SchemaVersion: "1.0.0", Name: "p", Environments: []string{"production"},
-		Assurance:  policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true, RequireEvaluation: true, RequireTreeDigest: true},
-		Signatures: policy.SignaturePolicy{TrustBundle: true},
+		Assurance:  policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true, RequireEvaluation: true, RequireTreeDigest: true, RequireSBOM: true},
+		Signatures: policy.SignaturePolicy{TrustBundle: true, Required: true},
+		Provenance: policy.ProvenancePolicy{Required: true},
 		Risk:       policy.RiskPolicy{Maximum: "low"},
 		Runtime:    policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
 		Evaluation: &policy.EvaluationPolicy{Executables: []policy.EvaluationExecutable{{Name: "sh", SHA256: "sha256:" + strings.Repeat("e", 64)}}, Environment: "assurance-eval", PinnedSpecs: []policy.PinnedSpec{{SpecDigest: procSpec, SuiteDigest: procSuite}}, RunnerKeys: []string{procRunner},
@@ -162,7 +164,7 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	ts.AddKey("skgate-evaluation-authorizer", nil)
 	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
 	benv, err := trustbundle.Sign(rootPriv, trustbundle.Bundle{Version: 1, IssuedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-		TrustedKeys: []attestation.TrustedKey{ek, vk}})
+		TrustedKeys: []attestation.TrustedKey{ek, vk, bk}})
 	if err != nil {
 		t.Fatal(err)
 	}

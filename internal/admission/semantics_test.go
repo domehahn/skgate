@@ -43,7 +43,7 @@ func TestPipelineEvidenceContradictingItselfIsRefused(t *testing.T) {
 		"unknown profile":                func(e *testutil.Evidence) { e.Pipeline.Profile = "other/v1" },
 		"unknown required-checks policy": func(e *testutil.Evidence) { e.Pipeline.PolicyVersion = "skil.required-checks/v0" },
 		"counts below the findings":      func(e *testutil.Evidence) { e.Findings = []testutil.Finding{{RuleID: "r", Severity: "high"}} },
-		"counts above the findings":      func(e *testutil.Evidence) { e.Scan.LowCount = 2 },
+		"counts above the findings":      func(e *testutil.Evidence) { e.Scan.LowCount = 2; e.Findings = []testutil.Finding{} },
 	} {
 		e := newEvalFx(t)
 		d := e.evaluate(e.pipelineRequest(t, mut, veRecord), "")

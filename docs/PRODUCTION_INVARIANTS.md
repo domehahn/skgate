@@ -13,9 +13,12 @@ check them before any key is read.
 | `assurance.require_evaluation: true` | no ALLOW without a skeval Verified Evaluation |
 | `assurance.require_complete: true` | no ALLOW from incomplete evidence |
 | `assurance.require_tree_digest: true` | the signed evidence must name the unpacked tree that skrun binds |
+| `assurance.require_sbom: true` | the signed evidence must carry a per-skill SBOM (`skil.skill-bom/v1`) bound to the package and tree digest |
+| `signatures.required: true` | a valid evidence signature alone never admits: the artifact signature statement (builder key) is verified too |
+| `provenance.required: true` | the in-toto provenance of a builder key about exactly this package digest is verified |
 | no `assurance.scripted_evaluation_environments` | scripted (model-less) evaluations are never production evidence (D7) |
 
-A policy that lacks any of the three `require_*` switches is refused with:
+A policy that lacks any of these switches is refused, naming every missing one:
 
 ```
 production requires assurance.require_evaluation=true, ...: a production policy may not admit without them (docs/PRODUCTION_INVARIANTS.md)
@@ -36,4 +39,24 @@ The following are denied at every production gate, whatever the policy says:
 * scripted evaluations;
 * stand-in or unattested provider-model evaluations;
 * unpinned drivers;
-* unsigned evidence.
+* unsigned evidence;
+* evidence without the skil evidence-pipeline members (checks, findings, pipeline profile), so that `complete` cannot be re-derived
+  (`SKGATE-EVIDENCE-PIPELINE-REQUIRED`; `require_complete` counts only a derived completeness, in every mode);
+* a Verified Evaluation whose `(spec_digest, suite_digest)` is not one of `evaluation.pinned_specs` (`SKGATE-EVALUATION-SPEC-NOT-PINNED`;
+  a policy without an evaluation block pins nothing).
+
+An SBOM that is present is always verified, in every mode (`SKGATE-EVIDENCE-SBOM-INVALID`): format, binding to the package digest and the
+signed `subject.tree_digest`, sorted unique file list with a sha256 each, and `bom_digest` recomputed as skil computes it (sha256 of the
+canonical JSON with `bom_digest` set to `""`). `require_sbom` makes its absence a denial (`SKGATE-EVIDENCE-SBOM-MISSING`).
+
+## Continuous trust: a policy change supersedes decisions
+
+A decision is bound to the policy digest it was made under. When the gate enforces another policy revision (any change of the policy,
+including keys installed from a new trust-registry version):
+
+* the signed status of the decision is `policy-superseded` (not valid);
+* no execution authorization is issued from it and an outstanding one is not consumed (`409 SKGATE-POLICY-CHANGED`);
+* skrun aborts a running job at its next status recheck; skwatch re-evaluates the deployed skill under the current policy.
+
+The signed status (`GET /api/v1/decisions/{id}/status`) is readable by the runner role and by the security-reviewer role (the continuous-trust
+monitor), not by a viewer. Consume also refuses an authorization whose admission decision is unknown, no longer an ALLOW or expired.

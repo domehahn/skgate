@@ -74,5 +74,26 @@ func ProductionEvaluationPolicy() map[string]any {
 
 // ProductionAssurance is the assurance block (as JSON members) of a production policy: every production invariant set.
 func ProductionAssurance() map[string]any {
-	return map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true, "require_evaluation": true, "require_tree_digest": true}
+	return map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true, "require_evaluation": true, "require_tree_digest": true, "require_sbom": true}
+}
+
+// ProductionSignatures is the signatures block (as JSON members) of a production policy: signature and provenance verification required, keys
+// only from the trust registry. Use it with ProductionProvenance.
+func ProductionSignatures() map[string]any {
+	return map[string]any{"required": true, "trusted_identities": []string{}, "trust_bundle": true}
+}
+
+// ProductionProvenance is the provenance block of a production policy.
+func ProductionProvenance() map[string]any { return map[string]any{"required": true} }
+
+// Provenance signs an in-toto statement about pkg (the package digest) with a builder key: what signatures.required and provenance.required verify.
+func Provenance(pkg string, priv ed25519.PrivateKey, keyID string) *attestation.DSSEEnvelope {
+	st := map[string]any{"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1",
+		"subject":   []any{map[string]any{"name": "skill.tgz", "digest": map[string]any{"sha256": strings.TrimPrefix(pkg, "sha256:")}}},
+		"predicate": map[string]any{"buildDefinition": map[string]any{"buildType": "test"}}}
+	b, err := json.Marshal(st)
+	if err != nil {
+		panic(err)
+	}
+	return SignRaw("application/vnd.in-toto+json", b, priv, keyID)
 }

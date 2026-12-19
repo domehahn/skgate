@@ -116,7 +116,7 @@ Between "consumed" and "the process exits" the world can change. What closes the
 * **short expiry**: an authorization cannot be consumed more than `ttl` (default 5 min, max 1 h) after issue, and issue itself re-checks revocation;
 * **atomic revocation check** inside consume (above): after `Revoke` returns, no consume succeeds (tested on both engines);
 * **in-flight re-check**: skrun asks for the signed status every `--recheck-interval` (default 30 s) and aborts the run on `revoked`,
-  `quarantined`, `not-allow`, `unknown`, and after 3 consecutive failures to obtain or verify the answer; `expired` does not abort (the
+  `quarantined`, `not-allow`, `policy-superseded`, `unknown`, and after 3 consecutive failures to obtain or verify the answer; `expired` does not abort (the
   authorization was valid at start). The window after a revocation is at most one interval plus the request timeout (10 s);
 * **maximum runtime**: the policy `timeout_seconds` bounds every run regardless of skgate's availability;
 * **post-run receipt**: `complete` and the signed skrun receipt (carrying decision id, authorization id, run id, attempt id, `aborted`) leave an
@@ -129,7 +129,7 @@ tolerated for two intervals. Set `--recheck-interval` and `timeout_seconds` to t
 
 Returns `{"decision_id","status","valid","checked_at","signed_status":<DSSE>}`; HTTP 200 (also for non-valid statuses), 404 `unknown`, 503 when the
 store cannot answer, 400 without a nonce. Only `signed_status` (payload type `application/vnd.skgate.status.v1+json`) is trusted: it carries
-`decision_id`, `status` (`valid`, `revoked`, `quarantined`, `expired`, `not-allow`, `unknown`), `valid`, `artifact_digest`, `environment`, the
+`decision_id`, `status` (`valid`, `revoked`, `quarantined`, `expired`, `not-allow`, `policy-superseded`, `unknown`), `valid`, `artifact_digest`, `environment`, the
 caller's `nonce`, `issued_at` and `expires_at = issued_at + 30 s`. A verifier checks the signature, the nonce it just generated, the decision id,
 the artifact and environment, and that it is not older than the window (60 s clock skew allowed). An old "valid" answer, an answer for another
 decision, an unsigned answer, an unreachable skgate: all mean "do not run".

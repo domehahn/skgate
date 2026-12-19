@@ -107,7 +107,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/v1/decisions", s.requireRole(auth.RoleAuditor, http.HandlerFunc(s.getDecisions)))
 	// Revocation re-check for a consumer (skrun) that holds a signed decision: is it still valid right now?
-	mux.Handle("GET /api/v1/decisions/{id}/status", s.requireRole(auth.RoleRunner, http.HandlerFunc(s.decisionStatus)))
+	// The signed status is read by the runtime (runner) and by the continuous-trust monitor (skwatch, role security-reviewer), which re-checks every
+	// admitted decision of a deployed skill; neither role can do the other's job (security-reviewer cannot consume, runner cannot quarantine).
+	mux.Handle("GET /api/v1/decisions/{id}/status", s.requireAnyRole([]auth.Role{auth.RoleRunner, auth.RoleSecurityReviewer}, http.HandlerFunc(s.decisionStatus)))
 
 	// Execution authorizations: the admission decision above is reusable and authorizes NO execution; a run needs one of these, consumed once.
 	mux.Handle("POST /api/v1/execution-authorizations", s.requireRole(auth.RoleAuthorizer, http.HandlerFunc(s.issueAuthorization)))
@@ -131,6 +133,11 @@ func principalFrom(r *http.Request) auth.Principal {
 
 // requireRole authenticates every request in every mode: a request without credentials is a 401, there is no anonymous or development role.
 func (s *Server) requireRole(requiredRole auth.Role, next http.Handler) http.Handler {
+	return s.requireAnyRole([]auth.Role{requiredRole}, next)
+}
+
+// requireAnyRole admits a principal whose role has the permission of at least one of the roles.
+func (s *Server) requireAnyRole(roles []auth.Role, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" {
@@ -147,8 +154,12 @@ func (s *Server) requireRole(requiredRole auth.Role, next http.Handler) http.Han
 			writeErr(w, 401, "SKGATE-UNAUTHORIZED", err.Error())
 			return
 		}
-		if !auth.HasPermission(principal.Role, requiredRole) {
-			writeErr(w, 403, "SKGATE-FORBIDDEN", fmt.Sprintf("role %s insufficient for required role %s", principal.Role, requiredRole))
+		permitted := false
+		for _, role := range roles {
+			permitted = permitted || auth.HasPermission(principal.Role, role)
+		}
+		if !permitted {
+			writeErr(w, 403, "SKGATE-FORBIDDEN", fmt.Sprintf("role %s insufficient for required role %s", principal.Role, roles[0]))
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
@@ -199,8 +210,11 @@ func (s *Server) evaluate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, decision)
 }
 
-// decisionStatus answers whether a previously issued decision may still be acted on: unknown decisions, non-ALLOW decisions, expired decisions
-// and decisions whose artifact has been revoked or quarantined since are not valid. A store error is a 503, never "valid".
+// StatusPolicySuperseded is the signed status of an ALLOW decision that was made under another policy revision than the one this gate enforces now.
+const StatusPolicySuperseded = "policy-superseded"
+
+// decisionStatus answers whether a previously issued decision may still be acted on: unknown decisions, non-ALLOW decisions, expired decisions,
+// decisions made under a superseded policy revision and decisions whose artifact has been revoked or quarantined since are not valid. A store error is a 503, never "valid".
 // The answer is signed with the decision key (payload type application/vnd.skgate.status.v1+json) and bound to the decision id, to the nonce the
 // caller supplied (?nonce=, at least 16 characters, so an old answer cannot be replayed for a new question) and to its issue time; a verifier
 // also enforces contract.StatusFreshness. The unsigned fields next to signed_status are for humans only.
@@ -233,6 +247,10 @@ func (s *Server) decisionStatus(w http.ResponseWriter, r *http.Request) {
 			st.Status = "not-allow"
 		case !now.Before(d.ExpiresAt):
 			st.Status = "expired"
+		case d.PolicyDigest != admission.PolicyDigest(s.evaluator.Policy):
+			// Continuous trust: a decision made under another policy revision is not acted on any more. The artifact must be re-evaluated under
+			// the policy in force (issuance and consume refuse it too); skrun aborts a running job at its next recheck, skwatch reports it.
+			st.Status = StatusPolicySuperseded
 		default:
 			revoked, rerr := s.store.IsRevokedFor(d.Subject.Digest, d.Environment, d.Tenant)
 			quarantined, qerr := s.store.IsQuarantinedFor(d.Subject.Digest, d.Environment, d.Tenant)

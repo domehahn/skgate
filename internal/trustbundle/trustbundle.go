@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skgate/internal/crypto/attestation"
+	"github.com/domehahn/skgate/internal/fsutil"
 )
 
 const (
@@ -205,12 +206,7 @@ func writeState(path string, s State) error {
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return fsutil.SyncDir(dir)
 }
 
 // Sign creates a signed bundle (used by the key ceremony tooling and tests; skgate itself never signs a registry).
