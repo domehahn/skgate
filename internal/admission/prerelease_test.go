@@ -39,8 +39,9 @@ func TestAPrereleaseIsAdmittedOnlyInAnAuthorizedNonProductionEnvironment(t *test
 	if d := fx.evaluate(versioned(fx, "production", "1.4.0-rc.1", "1.4.0-rc.1"), "jwt:bob"); !hasCode(d, "SKGATE-PRERELEASE-IN-PRODUCTION") {
 		t.Fatalf("production: %s %v", d.Decision, d.Reasons)
 	}
-	if d := fx.evaluate(versioned(fx, "production", "1.4.0+build.7", "1.4.0+build.7"), "jwt:bob"); d.Decision != Allow {
-		t.Fatalf("build metadata is not a pre-release: %s %v", d.Decision, d.Reasons)
+	// skillspec docs/prerelease.md 1.2: build metadata is refused everywhere (one version names one immutable artifact)
+	if d := fx.evaluate(versioned(fx, "production", "1.4.0+build.7", "1.4.0+build.7"), "jwt:bob"); !hasCode(d, "SKGATE-SUBJECT-VERSION-INVALID") {
+		t.Fatalf("build metadata must be refused: %s %v", d.Decision, d.Reasons)
 	}
 }
 
