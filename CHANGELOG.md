@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased: version contract, pre-releases only in authorized non-production environments
+## Unreleased: skillspec pre-release contract v1
+
+* **breaking.** Build metadata (`1.2.3+build.4`) is refused everywhere (`SKGATE-SUBJECT-VERSION-INVALID`), as skillspec `docs/prerelease.md`
+  1.2 requires: SemVer ignores it for precedence, so one version could name two artifacts. Republish such a package under a new strict version.
+* The version checks are `VersionDecision` and `SignedVersionDecision` and pass the shared skillspec vectors
+  (`internal/admission/testdata/skillspec-prerelease-admission.json`, digest-pinned).
+
+## Unreleased (earlier): version contract, pre-releases only in authorized non-production environments
 
 * **breaking.** The subject version must be SemVer 2.0.0 (`SKGATE-SUBJECT-VERSION-INVALID`); a production gate (a `--production` server or an
   environment named like production) also needs it (`SKGATE-SUBJECT-VERSION-MISSING`) and never admits a pre-release
