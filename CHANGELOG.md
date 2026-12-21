@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased: version contract, pre-releases only in authorized non-production environments
+
+* **breaking.** The subject version must be SemVer 2.0.0 (`SKGATE-SUBJECT-VERSION-INVALID`); a production gate (a `--production` server or an
+  environment named like production) also needs it (`SKGATE-SUBJECT-VERSION-MISSING`) and never admits a pre-release
+  (`SKGATE-PRERELEASE-IN-PRODUCTION`).
+* New `assurance.prerelease_environments`: the non-production environments of the policy in which a pre-release may be admitted; every other
+  environment denies it (`SKGATE-PRERELEASE-NOT-AUTHORIZED`). Production-named or unserved environments are refused by `Validate`, and
+  `ValidateProduction` refuses a policy that lists any.
+* The signed skil `subject.version` is read: it must equal the requested version (`SKGATE-EVIDENCE-SUBJECT-MISMATCH`). New
+  `assurance.require_signed_version` makes its absence a denial (`SKGATE-SUBJECT-VERSION-UNSIGNED`).
+* Migration: callers that sent a non-SemVer version (for example `"1"`) must send the package's SemVer version.
+
 ## Unreleased: Windows support for the file store and key custody
 
 * The file store's cross-process lock is real on Windows: `LockFileEx` on `.store.lock` (via `golang.org/x/sys/windows`, the one new

@@ -164,6 +164,14 @@ type AssurancePolicy struct {
 	// StandInEnvironments names the NON-production environments in which an evaluation labelled harness_adapter=stand-in is accepted. Production refuses a
 	// policy that lists any, and an environment named like production is refused here.
 	StandInEnvironments []string `json:"stand_in_environments,omitempty"`
+	// PrereleaseEnvironments names the NON-production environments in which a subject whose version is a SemVer 2.0.0 pre-release (for example
+	// 1.4.0-rc.1) may be admitted (skillspec docs/package-layout.md, Versioning). Every other environment denies a pre-release with
+	// SKGATE-PRERELEASE-NOT-AUTHORIZED, a production gate always with SKGATE-PRERELEASE-IN-PRODUCTION; production refuses a policy that lists any,
+	// and an environment named like production is refused here.
+	PrereleaseEnvironments []string `json:"prerelease_environments,omitempty"`
+	// RequireSignedVersion refuses signed evidence whose subject carries no version (skil SecurityEvidenceV1 subject.version): the version, and
+	// with it the pre-release decision, then comes from the signature instead of the request body.
+	RequireSignedVersion bool `json:"require_signed_version,omitempty"`
 	// RequireTreeDigest refuses evidence whose signed payload carries no subject.tree_digest: the digest of the unpacked package that skrun binds
 	// (S-18). Without it a package can be admitted but never run by skrun.
 	RequireTreeDigest bool `json:"require_tree_digest,omitempty"`
@@ -330,6 +338,14 @@ func (p Policy) Validate() error {
 		}
 		if !slices.Contains(p.Environments, e) {
 			return fmt.Errorf("assurance.stand_in_environments: %q is not one of the environments this policy serves", e)
+		}
+	}
+	for _, e := range p.Assurance.PrereleaseEnvironments {
+		if IsProductionEnvironment(e) {
+			return fmt.Errorf("assurance.prerelease_environments: %q is a production environment, a pre-release is never admitted there", e)
+		}
+		if !slices.Contains(p.Environments, e) {
+			return fmt.Errorf("assurance.prerelease_environments: %q is not one of the environments this policy serves", e)
 		}
 	}
 	for _, e := range p.Assurance.ScriptedEvaluationEnvironments {
@@ -538,6 +554,9 @@ func (p Policy) ValidateProduction() error {
 	}
 	if len(p.Assurance.StandInEnvironments) > 0 {
 		return fmt.Errorf("assurance.stand_in_environments is refused in production: a stand-in evaluation never counts for a production gate")
+	}
+	if len(p.Assurance.PrereleaseEnvironments) > 0 {
+		return fmt.Errorf("assurance.prerelease_environments is refused in production: a production gate never admits a pre-release")
 	}
 	if !p.Signatures.TrustBundle {
 		return fmt.Errorf("production requires signatures.trust_bundle: trusted keys come from a root-signed, versioned, rollback-protected trust registry (docs/TRUST_REGISTRY.md), never from keys listed in the policy file (those are for non-production use only)")

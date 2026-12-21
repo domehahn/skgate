@@ -17,6 +17,7 @@ check them before any key is read.
 | `signatures.required: true` | a valid evidence signature alone never admits: the artifact signature statement (builder key) is verified too |
 | `provenance.required: true` | the in-toto provenance of a builder key about exactly this package digest is verified |
 | no `assurance.scripted_evaluation_environments` | scripted (model-less) evaluations are never production evidence (D7) |
+| no `assurance.prerelease_environments` | a production gate never admits a SemVer pre-release |
 
 A policy that lacks any of these switches is refused, naming every missing one:
 
@@ -40,6 +41,9 @@ The following are denied at every production gate, whatever the policy says:
 * stand-in or unattested provider-model evaluations;
 * unpinned drivers;
 * unsigned evidence;
+* a subject version that is a SemVer 2.0.0 pre-release (`SKGATE-PRERELEASE-IN-PRODUCTION`), is not SemVer 2.0.0
+  (`SKGATE-SUBJECT-VERSION-INVALID`) or is missing (`SKGATE-SUBJECT-VERSION-MISSING`); when the signed evidence carries `subject.version`
+  it must equal the requested version (`SKGATE-EVIDENCE-SUBJECT-MISMATCH`), so a pre-release cannot be presented as stable;
 * evidence without the skil evidence-pipeline members (checks, findings, pipeline profile), so that `complete` cannot be re-derived
   (`SKGATE-EVIDENCE-PIPELINE-REQUIRED`; `require_complete` counts only a derived completeness, in every mode);
 * a Verified Evaluation whose `(spec_digest, suite_digest)` is not one of `evaluation.pinned_specs` (`SKGATE-EVALUATION-SPEC-NOT-PINNED`;

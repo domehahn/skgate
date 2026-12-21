@@ -39,7 +39,7 @@ func TestProductionRefusesInlineTrustRootsAndStartsOnlyWithARegistry(t *testing.
 	}
 	// the same refusals for the one-shot evaluator
 	in := filepath.Join(dir, "in.json")
-	_ = os.WriteFile(in, []byte(`{"subject":{"name":"a","version":"1","digest":"sha256:`+strings.Repeat("1", 64)+`"},"environment":"production","evidence":{"subject_digest":"sha256:`+strings.Repeat("1", 64)+`"}}`), 0o600)
+	_ = os.WriteFile(in, []byte(`{"subject":{"name":"a","version":"1.0.0","digest":"sha256:`+strings.Repeat("1", 64)+`"},"environment":"production","evidence":{"subject_digest":"sha256:`+strings.Repeat("1", 64)+`"}}`), 0o600)
 	if err := run([]string{"evaluate", "--production", "--policy", inline, "--input", in, "--decision-key-file", key, "--data-dir", dir}); err == nil || !strings.Contains(err.Error(), "signatures.trust_bundle") {
 		t.Fatalf("evaluate --production with inline keys: %v", err)
 	}

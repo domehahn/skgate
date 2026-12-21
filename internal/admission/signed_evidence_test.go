@@ -63,7 +63,7 @@ func (fx fixture) evaluate(req EvaluationRequest, requester string) Decision {
 
 func (fx fixture) req(ev testutil.Evidence) EvaluationRequest {
 	return EvaluationRequest{
-		Subject:     ArtifactSubject{Name: "x", Version: "1", Digest: subj},
+		Subject:     ArtifactSubject{Name: "x", Version: "1.0.0", Digest: subj},
 		Environment: "production",
 		Evidence:    Evidence{SubjectDigest: subj, SecurityEvidence: testutil.Sign(ev, fx.evPriv, "evidence-key")},
 	}
