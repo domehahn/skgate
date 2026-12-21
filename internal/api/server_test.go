@@ -205,7 +205,7 @@ func TestDecisionIDsAreUnique(t *testing.T) {
 
 func TestRequestBodyClaimsAreRejectedAsUnknownFields(t *testing.T) {
 	s, _, _ := newServer(t, true)
-	body := []byte(`{"subject":{"name":"s","version":"1","digest":"` + digestA + `"},"environment":"prod","evidence":{"subject_digest":"` + digestA + `","signature_verified":true},"approvals":["x"]}`)
+	body := []byte(`{"subject":{"name":"s","version":"1.0.0","digest":"` + digestA + `"},"environment":"prod","evidence":{"subject_digest":"` + digestA + `","signature_verified":true},"approvals":["x"]}`)
 	req := httptest.NewRequest("POST", "/api/v1/evaluate", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer admin-token-0123456789")
 	rr := httptest.NewRecorder()

@@ -181,6 +181,22 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	if !e.Policy.SupportsEnvironment(req.Environment) {
 		deny("SKGATE-ENVIRONMENT-DENIED", "policy does not apply to requested environment")
 	}
+	// Version contract (skillspec docs/package-layout.md, Versioning): a SemVer 2.0.0 pre-release is admitted only in an explicitly authorized
+	// non-production environment (policy assurance.prerelease_environments), never by a production gate. A version that is not SemVer is a DENY.
+	// When the signed evidence carries subject.version it must equal req.Subject.Version (checked with the evidence below).
+	if req.Subject.Version != "" {
+		pre, verr := semver.IsPrerelease(req.Subject.Version)
+		switch {
+		case verr != nil:
+			deny("SKGATE-SUBJECT-VERSION-INVALID", verr.Error())
+		case pre && (e.Production || policy.IsProductionEnvironment(req.Environment)):
+			deny("SKGATE-PRERELEASE-IN-PRODUCTION", "version "+req.Subject.Version+" is a pre-release: a production gate admits stable versions only")
+		case pre && !slices.Contains(e.Policy.Assurance.PrereleaseEnvironments, req.Environment):
+			deny("SKGATE-PRERELEASE-NOT-AUTHORIZED", "version "+req.Subject.Version+" is a pre-release and environment \""+req.Environment+"\" is not authorized for pre-releases (policy assurance.prerelease_environments)")
+		}
+	} else if e.Production || policy.IsProductionEnvironment(req.Environment) {
+		deny("SKGATE-SUBJECT-VERSION-MISSING", "a production gate needs the subject version to refuse pre-releases")
+	}
 	if e.Production && (e.Policy.Assurance.AllowUnsignedEvidence || e.Signer == nil) {
 		deny("SKGATE-PRODUCTION-CONFIG", "production requires signed evidence only and a decision signing key")
 	}
@@ -198,6 +214,12 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			d.EvidenceSource = "signed"
 			if a.SubjectName != "" && a.SubjectName != req.Subject.Name {
 				deny("SKGATE-EVIDENCE-SUBJECT-MISMATCH", "the signed evidence names another artifact than the request")
+			}
+			if a.SubjectVersion != "" && a.SubjectVersion != req.Subject.Version {
+				deny("SKGATE-EVIDENCE-SUBJECT-MISMATCH", "the signed evidence names another version than the request")
+			}
+			if a.SubjectVersion == "" && e.Policy.Assurance.RequireSignedVersion {
+				deny("SKGATE-SUBJECT-VERSION-UNSIGNED", "the policy requires the subject version from the signed evidence (subject.version), and it carries none")
 			}
 			d.EvidenceDigest = a.EvidenceDigest
 			d.EvidenceKeyID = a.SignerKeyID

@@ -186,7 +186,7 @@ func TestEvaluateRejectsLegacyApprovalsAndUnknownClaims(t *testing.T) {
 	pol := filepath.Join(dir, "p.json")
 	_ = os.WriteFile(pol, []byte(`{"schema_version":"1.0.0","name":"p","environments":["production"],"assurance":{"provider":"skil","minimum_version":"0.6.0","allow_unsigned_evidence":true},"signatures":{"required":false,"trusted_identities":[]},"capabilities":{"deny":[],"approval_required":[]},"provenance":{"required":false},"risk":{"maximum":"low"},"runtime":{"timeout_seconds":1,"max_output_bytes":1}}`), 0o600)
 	in := filepath.Join(dir, "r.json")
-	_ = os.WriteFile(in, []byte(`{"subject":{"name":"a","version":"1","digest":"sha256:`+strings.Repeat("1", 64)+`"},"environment":"production","evidence":{"subject_digest":"sha256:`+strings.Repeat("1", 64)+`"},"approvals":["x"]}`), 0o600)
+	_ = os.WriteFile(in, []byte(`{"subject":{"name":"a","version":"1.0.0","digest":"sha256:`+strings.Repeat("1", 64)+`"},"environment":"production","evidence":{"subject_digest":"sha256:`+strings.Repeat("1", 64)+`"},"approvals":["x"]}`), 0o600)
 	if err := run([]string{"evaluate", "--policy", pol, "--input", in, "--data-dir", dir}); err == nil {
 		t.Fatal("approvals string list accepted")
 	}

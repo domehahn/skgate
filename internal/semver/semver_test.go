@@ -41,3 +41,17 @@ func TestCompare(t *testing.T) {
 		t.Fatal("expected 1.0.0 == 1.0.0")
 	}
 }
+
+func TestIsPrereleaseFollowsSemVer2(t *testing.T) {
+	for v, want := range map[string]bool{"1.2.3": false, "1.2.3+build.4": false, "0.0.1": false, "1.2.3-beta.1": true, "1.0.0-rc.1+b": true, "1.0.0-0.3.7": true, "1.0.0-x-y.z": true} {
+		got, err := IsPrerelease(v)
+		if err != nil || got != want {
+			t.Fatalf("%s: got %v, %v", v, got, err)
+		}
+	}
+	for _, v := range []string{"", "v1.2.3", "1.2", "01.2.3", "1.2.3-", "1.2.3-01", "1.2.3+", "latest", "1.2.3 "} {
+		if _, err := IsPrerelease(v); err == nil {
+			t.Fatalf("%q accepted", v)
+		}
+	}
+}

@@ -278,7 +278,7 @@ func TestRevokedArtifactGetsNoEvaluationAuthorization(t *testing.T) {
 func TestEvaluationNeverMintsDecisionsOrEvidence(t *testing.T) {
 	f := newEvalFixture(t, nil)
 	f.issue(evalIssuerTok, evalReq())
-	req := admission.EvaluationRequest{Subject: admission.ArtifactSubject{Name: "s", Version: "1", Digest: evalPkg}, Environment: assuranceEnv, Evidence: admission.Evidence{SubjectDigest: evalPkg}}
+	req := admission.EvaluationRequest{Subject: admission.ArtifactSubject{Name: "s", Version: "1.0.0", Digest: evalPkg}, Environment: assuranceEnv, Evidence: admission.Evidence{SubjectDigest: evalPkg}}
 	rr := do(f.s, "POST", "/api/v1/evaluate", adminTok, req)
 	var d admission.Decision
 	_ = json.Unmarshal(rr.Body.Bytes(), &d)

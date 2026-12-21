@@ -30,6 +30,9 @@ type SecurityEvidenceV1 struct {
 	Subject         struct {
 		Digest string `json:"digest"`
 		Name   string `json:"name"`
+		// Version is the package version (SemVer 2.0.0) as skil read it from the package manifest, signed with the rest of the payload: the
+		// pre-release decision uses it instead of the request body when present.
+		Version string `json:"version,omitempty"`
 		// TreeDigest is the digest of the UNPACKED package in skrun's directory-digest framing, signed with the rest of the payload (S-18).
 		TreeDigest string `json:"tree_digest,omitempty"`
 	} `json:"subject"`
@@ -142,6 +145,7 @@ type Assurance struct {
 	EvidenceDigest  string
 	SignerKeyID     string
 	SubjectName     string // signed subject name (empty when the evidence has none)
+	SubjectVersion  string // signed subject version (empty when the evidence has none)
 	Signed          bool
 	// TreeDigest is the signed subject.tree_digest ("" when the evidence carries none).
 	TreeDigest string
@@ -266,6 +270,7 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 		Capabilities:   caps,
 		EvidenceDigest: ev.EvidenceDigest,
 		SubjectName:    ev.Subject.Name,
+		SubjectVersion: ev.Subject.Version,
 		SignerKeyID:    res.KeyID,
 		Signed:         true,
 	}, "", nil
