@@ -144,11 +144,12 @@ func TestEvaluationAuthorizationIssuanceAcrossTwoSkgateProcessesOnPostgres(t *te
 	_, bk := testutil.KeyFor(t, "builder-1", attestation.PurposeBuilder)       // and provenance.required, which needs a builder key
 	p := policy.Policy{
 		SchemaVersion: "1.0.0", Name: "p", Environments: []string{"production"},
-		Assurance:  policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true, RequireEvaluation: true, RequireTreeDigest: true, RequireSBOM: true},
-		Signatures: policy.SignaturePolicy{TrustBundle: true, Required: true},
-		Provenance: policy.ProvenancePolicy{Required: true},
-		Risk:       policy.RiskPolicy{Maximum: "low"},
-		Runtime:    policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
+		Assurance:    policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true, RequireEvaluation: true, RequireTreeDigest: true, RequireSBOM: true},
+		Signatures:   policy.SignaturePolicy{TrustBundle: true, Required: true},
+		Provenance:   policy.ProvenancePolicy{Required: true},
+		Capabilities: policy.CapabilityPolicy{Deny: policy.ProductionDeniedCapabilities(), ApprovalRequired: policy.ProductionApprovalCapabilities()},
+		Risk:         policy.RiskPolicy{Maximum: "low"},
+		Runtime:      policy.RuntimePolicy{AllowedCommands: []string{"git"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
 		Evaluation: &policy.EvaluationPolicy{Executables: []policy.EvaluationExecutable{{Name: "sh", SHA256: "sha256:" + strings.Repeat("e", 64)}}, Environment: "assurance-eval", PinnedSpecs: []policy.PinnedSpec{{SpecDigest: procSpec, SuiteDigest: procSuite}}, RunnerKeys: []string{procRunner},
 			Limits: policy.EvaluationLimits{TimeoutSeconds: 60, MaxMemoryMB: 256, MaxPIDs: 64, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 60, MaxExecutions: 16}},
 	}

@@ -16,6 +16,9 @@ func basePolicy(t *testing.T) (Policy, attestation.TrustedKey) {
 func withProductionInvariants(p Policy) Policy {
 	p.Assurance.RequireEvaluation, p.Assurance.RequireComplete, p.Assurance.RequireTreeDigest, p.Assurance.RequireSBOM = true, true, true, true
 	p.Signatures.Required, p.Provenance.Required = true, true
+	// the production baseline (ProductionBaselineViolations)
+	p.Capabilities.Deny = append(append([]string(nil), p.Capabilities.Deny...), ProductionDeniedCapabilities()...)
+	p.Capabilities.ApprovalRequired = append(append([]string(nil), p.Capabilities.ApprovalRequired...), ProductionApprovalCapabilities()...)
 	return p
 }
 

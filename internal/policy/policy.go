@@ -542,9 +542,10 @@ func IsProductionEnvironment(env string) bool {
 	return false
 }
 
-// ValidateProduction adds the checks that only hold in production: no test-only switches, keys only from the trust registry, and the assurance
-// invariants (require_evaluation, require_complete, require_tree_digest) all set. Every production entry point (serve --production,
-// evaluate --production) calls it; there is no flag that relaxes it.
+// ValidateProduction adds the checks that only hold in production: no test-only switches, keys only from the trust registry, the assurance
+// invariants (require_evaluation, require_complete, require_tree_digest, ...) all set, and no limit below the production baseline
+// (ProductionBaselineViolations). Every production entry point (serve --production, evaluate --production) calls it; there is no flag that
+// relaxes it.
 func (p Policy) ValidateProduction() error {
 	if err := p.Validate(); err != nil {
 		return err
@@ -570,7 +571,104 @@ func (p Policy) ValidateProduction() error {
 	if len(p.Assurance.ScriptedEvaluationEnvironments) > 0 {
 		return fmt.Errorf("assurance.scripted_evaluation_environments is refused in production: a scripted (model-less) evaluation never counts for a production gate (decision D7)")
 	}
+	// The production baseline (docs/PRODUCTION_INVARIANTS.md, "Production baseline"): the admission limits a production policy may tighten but
+	// never weaken. Fail closed: every violation is named with its rule id, and none of them can be switched off.
+	if v := p.ProductionBaselineViolations(); len(v) > 0 {
+		msgs := make([]string, len(v))
+		for i, x := range v {
+			msgs[i] = x.Rule + ": " + x.Message
+		}
+		return fmt.Errorf("production refuses a policy weaker than the production baseline: %s (docs/PRODUCTION_INVARIANTS.md)", strings.Join(msgs, "; "))
+	}
 	return nil
+}
+
+// Decision rule ids of the production baseline. ValidateProduction names them when it refuses a policy, and a production evaluator denies with
+// them should it ever hold a policy that was not validated (fail closed).
+const (
+	RuleBaselineRisk     = "SKGATE-PRODUCTION-BASELINE-RISK"
+	RuleBaselineDeny     = "SKGATE-PRODUCTION-BASELINE-DENY"
+	RuleBaselineNetwork  = "SKGATE-PRODUCTION-BASELINE-NETWORK"
+	RuleBaselineApproval = "SKGATE-PRODUCTION-BASELINE-APPROVAL"
+)
+
+// ProductionMaximumRisk is the highest risk.maximum a production policy may set (low or medium; high and critical are refused).
+const ProductionMaximumRisk = "medium"
+
+// ProductionDeniedCapabilities must all be in capabilities.deny of a production policy: a production gate never admits them, with or without
+// approval.
+func ProductionDeniedCapabilities() []string {
+	return []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"}
+}
+
+// ProductionApprovalCapabilities must each be in capabilities.approval_required (a signed approval by a trusted approver is needed) or in
+// capabilities.deny (never admitted) of a production policy: a production gate never admits them on evidence alone.
+func ProductionApprovalCapabilities() []string {
+	return []string{"external_api", "filesystem_write"}
+}
+
+// BaselineViolation is one way a policy is weaker than the production baseline.
+type BaselineViolation struct {
+	Rule    string // one of the RuleBaseline* ids
+	Field   string // the policy field, e.g. risk.maximum
+	Message string
+}
+
+// RiskRank orders the risk levels (low < medium < high < critical). Anything else ranks above critical, so an unknown risk is never within a
+// ceiling.
+func RiskRank(s string) int {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "low":
+		return 1
+	case "medium":
+		return 2
+	case "high":
+		return 3
+	case "critical":
+		return 4
+	default:
+		return 99
+	}
+}
+
+// ProductionBaselineViolations lists every way this policy is weaker than the production baseline: a risk ceiling above
+// ProductionMaximumRisk, a deny list without every ProductionDeniedCapabilities entry, runtime.allow_network, and a
+// ProductionApprovalCapabilities entry that is neither approval-required nor denied. Empty means the policy meets the baseline. Stricter values
+// (a lower ceiling, more denied or approval-required capabilities) always pass.
+//
+// assurance.review_requires_approval is deliberately not part of it: false is the STRICTER setting (a skil REVIEW verdict is then a DENY, see the
+// evaluator); true only lets a signed approval by a trusted approver accept such a verdict, which is the approval path the baseline keeps.
+func (p Policy) ProductionBaselineViolations() []BaselineViolation {
+	var out []BaselineViolation
+	if RiskRank(p.Risk.Maximum) > RiskRank(ProductionMaximumRisk) {
+		out = append(out, BaselineViolation{RuleBaselineRisk, "risk.maximum",
+			fmt.Sprintf("risk.maximum=%s exceeds the production ceiling %s", p.Risk.Maximum, ProductionMaximumRisk)})
+	}
+	var missing []string
+	for _, c := range ProductionDeniedCapabilities() {
+		if !slices.Contains(p.Capabilities.Deny, c) {
+			missing = append(missing, c)
+		}
+	}
+	if len(missing) > 0 {
+		out = append(out, BaselineViolation{RuleBaselineDeny, "capabilities.deny",
+			"capabilities.deny must contain " + strings.Join(missing, ", ") + ": a production gate never admits them"})
+	}
+	if p.Runtime.AllowNetwork {
+		out = append(out, BaselineViolation{RuleBaselineNetwork, "runtime.allow_network",
+			"runtime.allow_network=true is refused: a production execution authorization never grants network access"})
+	}
+	var unapproved []string
+	for _, c := range ProductionApprovalCapabilities() {
+		if !slices.Contains(p.Capabilities.ApprovalRequired, c) && !slices.Contains(p.Capabilities.Deny, c) {
+			unapproved = append(unapproved, c)
+		}
+	}
+	if len(unapproved) > 0 {
+		out = append(out, BaselineViolation{RuleBaselineApproval, "capabilities.approval_required",
+			"capabilities.approval_required (or capabilities.deny) must contain " + strings.Join(unapproved, ", ") + ": a production gate never admits them without a signed approval"})
+	}
+	return out
 }
 
 // MissingProductionInvariants lists the switches a production policy must set and this one does not (assurance.require_evaluation,

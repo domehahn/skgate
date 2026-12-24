@@ -63,8 +63,8 @@ func TestToolchainLifecycleContractUnit(t *testing.T) {
 			TrustedKeys:       []attestation.TrustedKey{evKey, builderKey},
 		},
 		Capabilities: policy.CapabilityPolicy{
-			Deny:             []string{"unrestricted_network"},
-			ApprovalRequired: []string{"filesystem_write"},
+			Deny:             []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"},
+			ApprovalRequired: []string{"filesystem_write", "external_api"},
 		},
 		Provenance: policy.ProvenancePolicy{Required: true},
 		Risk:       policy.RiskPolicy{Maximum: "medium"},

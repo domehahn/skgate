@@ -39,8 +39,9 @@ func basePolicy() policy.Policy {
 			TrustedIdentities: []string{"trusted-ci"},
 		},
 		Capabilities: policy.CapabilityPolicy{
-			Deny:             []string{"arbitrary_shell"},
-			ApprovalRequired: []string{"filesystem_write"},
+			// exactly the production baseline (policy.ProductionBaselineViolations), so production evaluations of this fixture are possible
+			Deny:             []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"},
+			ApprovalRequired: []string{"filesystem_write", "external_api"},
 		},
 		Provenance: policy.ProvenancePolicy{Required: false},
 		Risk:       policy.RiskPolicy{Maximum: "medium"},

@@ -189,6 +189,13 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	if e.Production && (e.Policy.Assurance.AllowUnsignedEvidence || e.Signer == nil) {
 		deny("SKGATE-PRODUCTION-CONFIG", "production requires signed evidence only and a decision signing key")
 	}
+	// The production baseline (policy.ProductionBaselineViolations): serve/evaluate --production refuse such a policy at start; a production
+	// evaluator that holds one anyway (an embedding that skipped ValidateProduction) denies every request with the rule id (fail closed).
+	if e.Production {
+		for _, v := range e.Policy.ProductionBaselineViolations() {
+			deny(v.Rule, v.Message)
+		}
+	}
 
 	// Assurance facts: derived from signed evidence, never from the request body.
 	var a Assurance
@@ -511,20 +518,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	return d
 }
 
-func riskRank(s string) int {
-	switch strings.ToLower(s) {
-	case "low":
-		return 1
-	case "medium":
-		return 2
-	case "high":
-		return 3
-	case "critical":
-		return 4
-	default:
-		return 99
-	}
-}
+func riskRank(s string) int { return policy.RiskRank(s) }
 
 func newID() string {
 	var b [12]byte
