@@ -309,7 +309,7 @@ func newFixtureFor(t *testing.T, dg string) *fixture {
 		"assurance":    testutil.ProductionAssurance(),
 		"evaluation":   testutil.ProductionEvaluationPolicy(),
 		"signatures":   testutil.ProductionSignatures(),
-		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
+		"capabilities": testutil.ProductionCapabilities(),
 		"provenance":   testutil.ProductionProvenance(),
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime":      map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 30, "max_output_bytes": 4096},

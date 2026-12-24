@@ -35,8 +35,10 @@ func newServer(t *testing.T, production bool) (*Server, ed25519.PrivateKey, *con
 		Environments:  []string{"prod"},
 		Assurance:     policy.AssurancePolicy{Provider: "skil", MinimumVersion: "0.6.0", RequireComplete: true},
 		Signatures:    policy.SignaturePolicy{TrustedKeys: []attestation.TrustedKey{key}},
-		Risk:          policy.RiskPolicy{Maximum: "low"},
-		Runtime:       policy.RuntimePolicy{AllowedCommands: []string{"git", "go"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
+		// The production baseline (policy.ProductionBaselineViolations): a production server denies under a policy without it.
+		Capabilities: policy.CapabilityPolicy{Deny: policy.ProductionDeniedCapabilities(), ApprovalRequired: policy.ProductionApprovalCapabilities()},
+		Risk:         policy.RiskPolicy{Maximum: "low"},
+		Runtime:      policy.RuntimePolicy{AllowedCommands: []string{"git", "go"}, TimeoutSeconds: 1, MaxOutputBytes: 1},
 	}
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	keyFile := filepath.Join(t.TempDir(), "k")

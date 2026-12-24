@@ -192,3 +192,12 @@ These changes are breaking on purpose.
    * `approver_key_ids`.
 
    A client that decodes the whole response strictly must accept them. The v1 `signed_decision` is unchanged.
+
+# Migration: production baseline
+
+Breaking for production only. `serve|evaluate --production` refuse a policy weaker than the production baseline
+([PRODUCTION_INVARIANTS.md](PRODUCTION_INVARIANTS.md#production-baseline)). The refusal names each rule id and field. To upgrade, set
+`risk.maximum` to `low` or `medium`, add `arbitrary_shell`, `unrestricted_network` and `unrestricted_secret_access` to `capabilities.deny`, set
+`runtime.allow_network` to `false`, and list `external_api` and `filesystem_write` in `capabilities.approval_required` (or in `deny`). A policy
+change supersedes the decisions made under the old policy digest, as for any policy change. Rollback: there is no switch; production refuses the
+weaker policy.

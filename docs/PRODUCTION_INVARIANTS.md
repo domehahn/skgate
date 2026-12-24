@@ -25,6 +25,36 @@ A policy that lacks any of these switches is refused, naming every missing one:
 production requires assurance.require_evaluation=true, ...: a production policy may not admit without them (docs/PRODUCTION_INVARIANTS.md)
 ```
 
+## Production baseline
+
+The invariants above are switches. The baseline is a set of admission limits that a production policy may tighten but never weaken. A
+production policy below it is refused at start by `serve|evaluate --production` (`ValidateProduction`), before any key is used. Every
+violation is named by its rule id. A production evaluator that holds such a policy anyway, for example an embedding that never called
+`ValidateProduction`, denies every request with the same rule id and signs nothing (fail closed). Outside production the baseline does not
+apply.
+
+| rule id | field | a production policy must | refused, for example |
+|---|---|---|---|
+| `SKGATE-PRODUCTION-BASELINE-RISK` | `risk.maximum` | be `low` or `medium` | `high`, `critical` |
+| `SKGATE-PRODUCTION-BASELINE-DENY` | `capabilities.deny` | contain `arbitrary_shell`, `unrestricted_network` and `unrestricted_secret_access` | `[]`, or one of them left out |
+| `SKGATE-PRODUCTION-BASELINE-NETWORK` | `runtime.allow_network` | be `false` | `true` |
+| `SKGATE-PRODUCTION-BASELINE-APPROVAL` | `capabilities.approval_required` | contain `external_api` and `filesystem_write`, unless `capabilities.deny` contains them | `[]`, or one of them left out |
+
+Stricter values always pass: a lower ceiling, more denied or more approval-required capabilities, or an approval capability moved to
+`deny`. Capability names are matched exactly, as at admission, so `ARBITRARY_SHELL` does not satisfy the rule. The lists are
+`policy.ProductionDeniedCapabilities` and `policy.ProductionApprovalCapabilities`; [`examples/production-policy.json`](../examples/production-policy.json)
+meets the baseline.
+
+`assurance.review_requires_approval` is not part of the baseline, because neither value weakens admission. With `false`, a skil REVIEW verdict is
+a DENY (`SKGATE-ASSURANCE-FAILED`). With `true`, it is `REVIEW_REQUIRED` until a valid signed approval by a trusted approver accepts it. That
+approval path is the one the baseline keeps.
+
+A refusal looks like this:
+
+```
+production refuses a policy weaker than the production baseline: SKGATE-PRODUCTION-BASELINE-RISK: risk.maximum=critical exceeds the production ceiling medium; ... (docs/PRODUCTION_INVARIANTS.md)
+```
+
 ## Keys and identity (D8)
 
 * The decision key is in OpenBao Transit: `--decision-key-transit`. `--decision-key-file` is refused.

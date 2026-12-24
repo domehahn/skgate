@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: production baseline, no policy downgrade in production
+
+* **breaking.** `serve|evaluate --production` refuse a policy that is weaker than the production baseline (`ValidateProduction`). Each violation
+  is named by its rule id:
+  * a risk ceiling above `medium` (`SKGATE-PRODUCTION-BASELINE-RISK`);
+  * a `capabilities.deny` without `arbitrary_shell`, `unrestricted_network` and `unrestricted_secret_access` (`SKGATE-PRODUCTION-BASELINE-DENY`);
+  * `runtime.allow_network: true` (`SKGATE-PRODUCTION-BASELINE-NETWORK`);
+  * `external_api` or `filesystem_write` in neither `capabilities.approval_required` nor `capabilities.deny` (`SKGATE-PRODUCTION-BASELINE-APPROVAL`).
+
+  Before, such a policy started as long as it kept the assurance invariants. A production evaluator that holds one anyway denies with the same
+  ids (fail closed). Stricter policies are unaffected. See [docs/PRODUCTION_INVARIANTS.md](docs/PRODUCTION_INVARIANTS.md#production-baseline).
+* Migration: run `skgate evaluate --production` (or `serve --production`) against the production policy. If it is refused, raise the policy to the
+  baseline; `examples/production-policy.json` already meets it. Non-production policies need no change.
+
 ## Unreleased: skillspec pre-release contract v1
 
 * **breaking.** Build metadata (`1.2.3+build.4`) is refused everywhere (`SKGATE-SUBJECT-VERSION-INVALID`), as skillspec `docs/prerelease.md`

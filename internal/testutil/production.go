@@ -83,6 +83,18 @@ func ProductionSignatures() map[string]any {
 	return map[string]any{"required": true, "trusted_identities": []string{}, "trust_bundle": true}
 }
 
+// ProductionDenied and ProductionApproval are the capability lists of the production baseline (policy.ProductionDeniedCapabilities,
+// policy.ProductionApprovalCapabilities; internal/policy tests check they are equal).
+var (
+	ProductionDenied   = []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"}
+	ProductionApproval = []string{"external_api", "filesystem_write"}
+)
+
+// ProductionCapabilities is the capabilities block (as JSON members) of a production policy: exactly the production baseline.
+func ProductionCapabilities() map[string]any {
+	return map[string]any{"deny": append([]string(nil), ProductionDenied...), "approval_required": append([]string(nil), ProductionApproval...)}
+}
+
 // ProductionProvenance is the provenance block of a production policy.
 func ProductionProvenance() map[string]any { return map[string]any{"required": true} }
 

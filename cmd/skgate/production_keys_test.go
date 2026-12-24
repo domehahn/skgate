@@ -35,7 +35,7 @@ func newProdSetup(t *testing.T) prodSetup {
 		"schema_version": "1.0.0", "name": "prod", "environments": []string{"production"},
 		"assurance": testutil.ProductionAssurance(), "evaluation": testutil.ProductionEvaluationPolicy(),
 		"signatures":   testutil.ProductionSignatures(),
-		"capabilities": map[string]any{"deny": []string{}, "approval_required": []string{}},
+		"capabilities": testutil.ProductionCapabilities(),
 		"provenance":   testutil.ProductionProvenance(), "risk": map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo"}, "allowed_secrets": []string{}, "timeout_seconds": 30, "max_output_bytes": 4096},
 	}
