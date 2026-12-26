@@ -34,6 +34,7 @@ inside the decision object. skrun accepts either the bare envelope or the whole 
 | `tenant` | optional; asserted by the authenticated requester (never by the artifact), scopes key authority, carried into the execution authorization |
 | `audience` | `skrun` |
 | `artifact_digest` | `sha256:<hex>` of what the consumer binds: the digest of the directory it is about to run (skrun `DigestDirectory`), which it recomputes and compares. With skil evidence that carries `subject.tree_digest` it is that tree digest (S-18); otherwise the admitted artifact digest |
+| `artifact_kind` | optional. `hook` when the admitted artifact is a hook package; **omitted for a skill** (see "Artifact kind" below). Derived from the signed evidence (`subject.artifact_type`), never from the request |
 | `package_digest` | optional; present exactly when `artifact_digest` is a tree digest: the digest of the package archive (the evidence subject, the key of revocation, quarantine and status). skrun with `--package` verifies the archive has it and unpacks to `artifact_digest` |
 | `policy_name`, `policy_digest` | the skgate policy the decision was made under |
 | `evidence_digest` | digest of the signed security evidence the decision rests on |
@@ -78,6 +79,7 @@ request returns the stored authorization (200), a different one for the same run
 |---|---|
 | `authorization_id`, `decision_id` | this authorization and the admission decision it derives from |
 | `audience` (`skrun`), `environment`, `tenant` | where and for whom |
+| `artifact_kind` | `hook` when this authorizes the execution of a hook package, omitted for a skill; copied from the decision |
 | `artifact_digest`, `package_digest`, `policy_digest` | `artifact_digest` is what skrun binds (the tree digest when the evidence carries one, as in the decision); `package_digest` the admitted archive digest (omitted when equal); the policy it was admitted under |
 | `executables` | optional, sorted by command: `{command, path, sha256}` pins from the policy (`runtime.executables`): the resolved absolute binary skrun must execute for that command. skrun resolves the command (LookPath, symlinks evaluated) and refuses, before consuming, when the path or digest differs; with `runtime.require_executable_pins` issuance is refused for a command without a pin (`SKGATE-EXECUTABLE-NOT-PINNED`) |
 | `run_id`, `task_id` | the one run (and task) it is bound to |
@@ -142,6 +144,27 @@ decision, an unsigned answer, an unreachable skgate: all mean "do not run".
 4. `issued_at` is not in the future (5 min skew), `expires_at` is in the future and at most 7 days (decision) / 1 hour (authorization) away.
 5. `artifact_digest` equals `runtime_policy.artifact_digest` and the digest of the directory about to run; for an authorization also `run_id` equals the run being started and `commands == runtime_policy.allowed_commands`.
 6. For an authorization: consume it at skgate and verify the signed proof (above) **before** anything runs.
+7. `artifact_kind` is absent (a skill) or `hook`, and equals the kind of what is about to run. A consumer that executes skills refuses a hook
+   authorization, a consumer that executes hooks refuses one without the member, and the kind the package itself declares must agree.
+
+## Artifact kind
+
+skillspec `docs/artifact-kinds.md` is the contract; this is skgate's part of it.
+
+* **Source.** The kind is derived from the signed evidence: `subject.artifact_type` `hook-package` is a hook; `skill-package`, the older
+  `compiled-skill` and an absent member are a skill; any other value is a denial (`SKGATE-ARTIFACT-KIND-UNKNOWN`). The optional request member
+  `artifact_kind` is a claim: when it differs from the derived kind the decision is a denial (`SKGATE-ARTIFACT-KIND-MISMATCH`).
+* **Policy.** `artifact_kinds` lists the kinds a policy admits. Without it only skills are admitted; a hook under a policy that does not list
+  `hook` is denied (`SKGATE-ARTIFACT-KIND-NOT-ADMITTED`). Listing a kind changes no other rule: a hook passes exactly the checks a skill
+  passes, in production the whole production baseline.
+* **Decision.** The member `artifact_kind` is signed into v1 and v1.1 with the value `hook` and omitted for a skill. A skill decision is
+  therefore unchanged, and a verifier that predates the member (strict parsing) refuses a hook decision.
+* **Execution authorization.** `POST /api/v1/execution-authorizations` takes `artifact_kind` (`skill`, the default, or `hook`): what the caller
+  is about to execute. It must equal the kind of the decision, in both directions (`403 SKGATE-ARTIFACT-KIND-MISMATCH`). A hook authorization
+  is single-use and short (`max_uses` 1, `ttl_seconds` at most 300, else `400 SKGATE-HOOK-AUTHORIZATION-INVALID`) and every command needs an
+  executable pin with a `sha256` in `runtime.executables`, whatever `require_executable_pins` says (`403 SKGATE-EXECUTABLE-NOT-PINNED`).
+* **Evaluation authorizations** carry no kind. They authorize an evaluation run of a package of either kind in an `assurance-*` environment
+  and are never consumable as an execution authorization.
 
 ## v1.1: production mode and gate identity (`skgate.decision/v1.1`)
 

@@ -157,6 +157,9 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	if req.Evidence.SubjectDigest != req.Subject.Digest {
 		deny("SKGATE-EVIDENCE-SUBJECT-MISMATCH", "evidence is not bound to the requested artifact digest")
 	}
+	if req.ArtifactKind != "" && !policy.ValidArtifactKind(req.ArtifactKind) {
+		deny("SKGATE-ARTIFACT-KIND-UNKNOWN", fmt.Sprintf("unknown artifact_kind %q (want %q or %q)", req.ArtifactKind, policy.KindSkill, policy.KindHook))
+	}
 
 	// Check Revocation Status - FAIL CLOSED if storage/lookup fails
 	if e.Revocations != nil {
@@ -244,6 +247,22 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 	if !a.Signed && d.EvidenceSource != "unsigned-test" {
 		// nothing derived: every assurance check below fails closed on the zero Assurance
 		a = Assurance{}
+	}
+	// Artifact kind (skillspec docs/artifact-kinds.md). It comes from the signed evidence; only the unsigned test path, which never yields a
+	// signed decision, takes it from the request. A claim that differs is a DENY in both directions, and a kind the policy does not list is not
+	// admitted. Nothing below depends on the kind: a hook passes exactly the checks a skill passes.
+	kind := a.ArtifactKind
+	if !a.Signed {
+		kind = policy.KindSkill
+		if d.EvidenceSource == "unsigned-test" && policy.ValidArtifactKind(req.ArtifactKind) {
+			kind = req.ArtifactKind
+		}
+	} else if req.ArtifactKind != "" && req.ArtifactKind != kind {
+		deny("SKGATE-ARTIFACT-KIND-MISMATCH", fmt.Sprintf("the request states artifact kind %q, the signed evidence is about a %s package", req.ArtifactKind, kind))
+	}
+	d.ArtifactKind = wireKind(kind)
+	if !e.Policy.AdmitsKind(kind) {
+		deny("SKGATE-ARTIFACT-KIND-NOT-ADMITTED", fmt.Sprintf("policy %q does not admit artifacts of kind %q (policy artifact_kinds)", e.Policy.Name, kind))
 	}
 	if a.Provider != e.Policy.Assurance.Provider {
 		deny("SKGATE-ASSURANCE-PROVIDER", "required assurance provider is missing")
@@ -475,6 +494,7 @@ func (e Evaluator) EvaluateAs(req EvaluationRequest, requester string) Decision 
 			Tenant:         d.Tenant,
 			ArtifactDigest: boundDigest,
 			PackageDigest:  packageDigest,
+			ArtifactKind:   d.ArtifactKind,
 			PolicyName:     d.PolicyName,
 			PolicyDigest:   d.PolicyDigest,
 			EvidenceDigest: d.EvidenceDigest,

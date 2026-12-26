@@ -64,6 +64,9 @@ type EvaluationRequest struct {
 	// Tenant is asserted by the authenticated requester (never by the artifact or its evidence). It scopes key authority and is signed into the decision.
 	Tenant   string   `json:"tenant,omitempty"`
 	Evidence Evidence `json:"evidence"`
+	// ArtifactKind is a CLAIM of the requester ("skill" or "hook"). The kind of the artifact is derived from the signed evidence
+	// (subject.artifact_type); a claim that differs from it is a DENY, and an absent claim is not a mismatch.
+	ArtifactKind string `json:"artifact_kind,omitempty"`
 	// ApprovalRecords are signed approvals (DSSE, payloadType ApprovalPayloadType) by approver keys of the policy. There is no
 	// unsigned approval list: a string in the request never approves anything.
 	ApprovalRecords []attestation.DSSEEnvelope `json:"approval_records,omitempty"`
@@ -126,11 +129,15 @@ type Decision struct {
 	PolicyDigest   string          `json:"policy_digest"`
 	EvidenceDigest string          `json:"evidence_digest,omitempty"`
 	// TreeDigest is the signed subject.tree_digest the decision's artifact_digest carries (empty when the evidence has none).
-	TreeDigest  string    `json:"tree_digest,omitempty"`
-	EvaluatedAt time.Time `json:"evaluated_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	Issuer      string    `json:"issuer,omitempty"`
-	KeyID       string    `json:"key_id,omitempty"`
+	TreeDigest string `json:"tree_digest,omitempty"`
+	// ArtifactKind is the kind of the admitted artifact as the signed evidence states it: "hook" for a hook package, EMPTY for a skill (the member
+	// is omitted, so the decision of a skill is unchanged for every existing consumer). Use Kind() to read it. An execution authorization is
+	// issued only for the use that matches it.
+	ArtifactKind string    `json:"artifact_kind,omitempty"`
+	EvaluatedAt  time.Time `json:"evaluated_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	Issuer       string    `json:"issuer,omitempty"`
+	KeyID        string    `json:"key_id,omitempty"`
 	// RequestedBy is the authenticated identity that asked for the decision (never taken from the request body).
 	RequestedBy string `json:"requested_by,omitempty"`
 	// EvidenceSource is "signed" (derived from verified signed evidence) or "unsigned-test" (policy.assurance.allow_unsigned_evidence).
@@ -155,3 +162,7 @@ type Decision struct {
 	Reasons           []Reason                  `json:"reasons"`
 	RuntimePolicy     *RuntimePolicy            `json:"runtime_policy,omitempty"`
 }
+
+// Kind is the artifact kind of the decision: policy.KindHook for a hook package, policy.KindSkill otherwise (a decision without the member is
+// about a skill).
+func (d Decision) Kind() string { return NormalizeKind(d.ArtifactKind) }

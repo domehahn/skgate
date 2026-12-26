@@ -33,6 +33,9 @@ type Policy struct {
 	Provenance    ProvenancePolicy `json:"provenance"`
 	Risk          RiskPolicy       `json:"risk"`
 	Runtime       RuntimePolicy    `json:"runtime"`
+	// ArtifactKinds are the artifact kinds this policy admits (skillspec docs/artifact-kinds.md): "skill" and "hook". Absent: skills only. A hook
+	// package is admitted only when "hook" is listed; listing a kind relaxes no other rule (the production baseline is the same for every kind).
+	ArtifactKinds []string `json:"artifact_kinds,omitempty"`
 	// Evaluation switches this skgate into assurance mode for evaluation runs (docs/EVALUATION_ISSUER.md). Absent: the evaluation endpoints are off.
 	Evaluation *EvaluationPolicy `json:"evaluation,omitempty"`
 	// Offline enables signed offline-decision bundles (pkg/offline, E06-R026). Absent: skgate issues none, and a consumer must not act offline.
@@ -271,6 +274,23 @@ type RuntimePolicy struct {
 	RequireExecutablePins bool `json:"require_executable_pins,omitempty"`
 }
 
+// Artifact kinds (skillspec docs/artifact-kinds.md). A package without a declared kind is a skill; a hook is explicit, never a default.
+const (
+	KindSkill = "skill"
+	KindHook  = "hook"
+)
+
+// ValidArtifactKind reports whether kind is one of the kinds the supply chain knows.
+func ValidArtifactKind(kind string) bool { return kind == KindSkill || kind == KindHook }
+
+// AdmitsKind reports whether the policy admits artifacts of kind. Without artifact_kinds only skills are admitted.
+func (p Policy) AdmitsKind(kind string) bool {
+	if len(p.ArtifactKinds) == 0 {
+		return kind == KindSkill
+	}
+	return slices.Contains(p.ArtifactKinds, kind)
+}
+
 func Load(path string) (Policy, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -300,6 +320,14 @@ func (p Policy) Validate() error {
 	}
 	if p.Assurance.Provider == "" {
 		return fmt.Errorf("assurance.provider is required")
+	}
+	for i, k := range p.ArtifactKinds {
+		if !ValidArtifactKind(k) {
+			return fmt.Errorf("artifact_kinds[%d]: unknown artifact kind %q (want %q or %q)", i, k, KindSkill, KindHook)
+		}
+		if slices.Contains(p.ArtifactKinds[:i], k) {
+			return fmt.Errorf("artifact_kinds lists %q twice", k)
+		}
 	}
 	if p.Offline != nil && (p.Offline.MaxTTLSeconds < 60 || p.Offline.MaxTTLSeconds > MaxOfflineTTLSeconds) {
 		return fmt.Errorf("offline.max_ttl_seconds must be between 60 and %d", MaxOfflineTTLSeconds)

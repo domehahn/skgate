@@ -91,6 +91,9 @@ func VerifyV11(env attestation.DSSEEnvelope, pub ed25519.PublicKey, now time.Tim
 	if p.SchemaVersion != SchemaVersionV11 || p.Decision != "ALLOW" {
 		return zero, errors.New("payload is not a v1.1 ALLOW decision")
 	}
+	if err := CheckArtifactKind(p.ArtifactKind); err != nil {
+		return zero, err
+	}
 	if p.KeyID != KeyID(pub) {
 		return zero, errors.New("decision names another signing key")
 	}
