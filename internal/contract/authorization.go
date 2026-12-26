@@ -47,18 +47,21 @@ type AuthorizationPayload struct {
 	Tenant          string `json:"tenant,omitempty"`
 	// ArtifactDigest is what skrun binds: the digest of the directory it runs. With skil evidence that carries subject.tree_digest it is the tree
 	// digest and PackageDigest is the digest of the package archive the decision was admitted for.
-	ArtifactDigest string        `json:"artifact_digest"`
-	PackageDigest  string        `json:"package_digest,omitempty"`
-	PolicyDigest   string        `json:"policy_digest"`
-	RunID          string        `json:"run_id"`
-	TaskID         string        `json:"task_id,omitempty"`
-	Commands       []string      `json:"commands"`
-	MaxUses        int           `json:"max_uses"`
-	IssuedAt       string        `json:"issued_at"`
-	ExpiresAt      string        `json:"expires_at"`
-	IssuedBy       string        `json:"issued_by"`
-	KeyID          string        `json:"key_id"`
-	RuntimePolicy  RuntimePolicy `json:"runtime_policy"`
+	ArtifactDigest string `json:"artifact_digest"`
+	PackageDigest  string `json:"package_digest,omitempty"`
+	// ArtifactKind is "hook" when this authorizes the execution of a hook package and is OMITTED when it authorizes a skill. The runtime refuses
+	// an authorization whose kind differs from what it is about to execute, in both directions.
+	ArtifactKind  string        `json:"artifact_kind,omitempty"`
+	PolicyDigest  string        `json:"policy_digest"`
+	RunID         string        `json:"run_id"`
+	TaskID        string        `json:"task_id,omitempty"`
+	Commands      []string      `json:"commands"`
+	MaxUses       int           `json:"max_uses"`
+	IssuedAt      string        `json:"issued_at"`
+	ExpiresAt     string        `json:"expires_at"`
+	IssuedBy      string        `json:"issued_by"`
+	KeyID         string        `json:"key_id"`
+	RuntimePolicy RuntimePolicy `json:"runtime_policy"`
 	// Executables pins each authorized command to the resolved binary skrun must execute (path, optional sha256). Sorted by command.
 	Executables []ExecutablePin `json:"executables,omitempty"`
 }

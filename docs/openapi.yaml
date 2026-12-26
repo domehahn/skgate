@@ -181,7 +181,7 @@ paths:
   /api/v1/execution-authorizations:
     post:
       summary: Issue an execution authorization for one run of an admitted artifact (role authorizer or admin)
-      description: Body {decision_id, run_id, task_id?, commands[], ttl_seconds?, max_uses?}. 201 with {authorization_id, signed_authorization}; 200 when the identical request is repeated; 409 when the run already has a different authorization or the policy changed since admission; 403 for a non-ALLOW, expired or revoked decision or a command outside the admitted runtime policy.
+      description: Body {decision_id, run_id, task_id?, commands[], ttl_seconds?, max_uses?, artifact_kind? ("skill" default | "hook": what the caller is about to execute)}. 201 with {authorization_id, signed_authorization}; 200 when the identical request is repeated; 409 when the run already has a different authorization or the policy changed since admission; 403 for a non-ALLOW, expired or revoked decision or a command outside the admitted runtime policy; 403 SKGATE-ARTIFACT-KIND-MISMATCH when artifact_kind is not the kind of the admitted artifact (a hook decision yields no skill authorization and the reverse); for a hook 400 SKGATE-HOOK-AUTHORIZATION-INVALID when max_uses is above 1 or ttl_seconds above 300, and 403 SKGATE-EXECUTABLE-NOT-PINNED when a command has no executable pin with a sha256.
       responses:
         "201": {description: Issued}
         "200": {description: Already issued for this run, same request}

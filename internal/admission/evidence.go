@@ -30,6 +30,9 @@ type SecurityEvidenceV1 struct {
 	Subject         struct {
 		Digest string `json:"digest"`
 		Name   string `json:"name"`
+		// ArtifactType is the kind of package skil scanned ("skill-package", "hook-package"), signed with the rest of the payload: the artifact
+		// kind of the decision is derived from it (KindFromArtifactType), never from the request.
+		ArtifactType string `json:"artifact_type,omitempty"`
 		// Version is the package version (SemVer 2.0.0) as skil read it from the package manifest, signed with the rest of the payload: the
 		// pre-release decision uses it instead of the request body when present.
 		Version string `json:"version,omitempty"`
@@ -155,6 +158,8 @@ type Assurance struct {
 	EvaluationCheck, EvaluationResultDigest string
 	// SBOMDigest is the verified bom_digest of the signed SBOM ("" when the evidence carries none).
 	SBOMDigest string
+	// ArtifactKind is the kind of the artifact (policy.KindSkill or policy.KindHook) derived from the signed subject.artifact_type.
+	ArtifactKind string
 	// ReviewOnly is true when the evidence is not CLEAR only because skil's verdict is REVIEW (status PASS or WARN, closure not UNSAFE): the
 	// one outcome policy.assurance.review_requires_approval turns into an approval case.
 	ReviewOnly bool
@@ -229,6 +234,10 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 	if !now.Before(ev.ExpiresAt) {
 		return Assurance{}, "SKGATE-EVIDENCE-EXPIRED", fmt.Errorf("signed evidence expired at %s", ev.ExpiresAt.UTC().Format(time.RFC3339))
 	}
+	kind, kerr := KindFromArtifactType(ev.Subject.ArtifactType)
+	if kerr != nil {
+		return Assurance{}, "SKGATE-ARTIFACT-KIND-UNKNOWN", kerr
+	}
 	caps := append([]string{}, ev.Capabilities...)
 	if ev.Subject.TreeDigest != "" {
 		if err := digest.ValidateSHA256(ev.Subject.TreeDigest); err != nil {
@@ -273,6 +282,7 @@ func DeriveAssurance(v *attestation.Verifier, env attestation.DSSEEnvelope, p po
 		SubjectVersion: ev.Subject.Version,
 		SignerKeyID:    res.KeyID,
 		Signed:         true,
+		ArtifactKind:   kind,
 	}, "", nil
 }
 

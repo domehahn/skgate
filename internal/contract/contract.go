@@ -55,7 +55,10 @@ type Payload struct {
 	ArtifactDigest string `json:"artifact_digest"`
 	// PackageDigest is the digest of the package archive (.tgz) the decision was admitted for, present when ArtifactDigest is the tree digest of
 	// its unpacked contents (skil subject.tree_digest). Omitted when both are the same thing.
-	PackageDigest  string        `json:"package_digest,omitempty"`
+	PackageDigest string `json:"package_digest,omitempty"`
+	// ArtifactKind is "hook" when the admitted artifact is a hook package and is OMITTED for a skill (skillspec docs/artifact-kinds.md), so the
+	// decision of a skill is byte-compatible with every verifier and a strict verifier that predates the member refuses a hook decision.
+	ArtifactKind   string        `json:"artifact_kind,omitempty"`
 	PolicyName     string        `json:"policy_name"`
 	PolicyDigest   string        `json:"policy_digest"`
 	EvidenceDigest string        `json:"evidence_digest,omitempty"`
@@ -64,6 +67,18 @@ type Payload struct {
 	IssuedBy       string        `json:"issued_by"`
 	KeyID          string        `json:"key_id"`
 	RuntimePolicy  RuntimePolicy `json:"runtime_policy"`
+}
+
+// KindHook is the only value of the signed artifact_kind member; a skill has none.
+const KindHook = "hook"
+
+// CheckArtifactKind refuses an artifact_kind member that is neither absent (a skill) nor "hook". "skill" is never written: an explicit value
+// that a signer does not emit is a statement this contract does not define.
+func CheckArtifactKind(kind string) error {
+	if kind != "" && kind != KindHook {
+		return fmt.Errorf("artifact_kind %q is not defined (omitted for a skill, %q for a hook)", kind, KindHook)
+	}
+	return nil
 }
 
 // SignStatement signs a store-integrity statement (epoch records, chain anchors) with the decision key. The domain string separates these
@@ -253,6 +268,9 @@ func Verify(env attestation.DSSEEnvelope, pub ed25519.PublicKey, now time.Time) 
 	}
 	if p.SchemaVersion != SchemaVersion || p.Decision != "ALLOW" {
 		return zero, errors.New("payload is not a v1 ALLOW decision")
+	}
+	if err := CheckArtifactKind(p.ArtifactKind); err != nil {
+		return zero, err
 	}
 	exp, err := time.Parse(time.RFC3339, p.ExpiresAt)
 	if err != nil {

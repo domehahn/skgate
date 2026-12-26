@@ -11,6 +11,7 @@ import (
 
 	"github.com/domehahn/skgate/internal/admission"
 	"github.com/domehahn/skgate/internal/contract"
+	"github.com/domehahn/skgate/internal/policy"
 	"github.com/domehahn/skgate/internal/store"
 )
 
@@ -29,7 +30,13 @@ type authorizationRequest struct {
 	TTLSeconds int `json:"ttl_seconds,omitempty"`
 	// MaxUses is the number of distinct run attempts that may consume it (default 1, at most contract.MaxAuthorizationUses).
 	MaxUses int `json:"max_uses,omitempty"`
+	// ArtifactKind is what the caller is about to execute: "skill" (the default when absent) or "hook". It must equal the kind of the admitted
+	// artifact (skillspec docs/artifact-kinds.md): a hook decision yields no skill authorization and a skill decision no hook authorization.
+	ArtifactKind string `json:"artifact_kind,omitempty"`
 }
+
+// MaxHookAuthorizationTTL is the longest validity of the execution authorization of a hook: it authorizes one start, soon.
+const MaxHookAuthorizationTTL = 5 * time.Minute
 
 type authorizationResponse struct {
 	AuthorizationID string          `json:"authorization_id"`
@@ -59,9 +66,19 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "SKGATE-AUTHORIZATION-INVALID", "commands must list between 1 and 32 command basenames")
 		return
 	}
+	use := admission.NormalizeKind(in.ArtifactKind)
+	if !policy.ValidArtifactKind(use) {
+		writeErr(w, 400, "SKGATE-AUTHORIZATION-INVALID", fmt.Sprintf("artifact_kind must be %q (the default) or %q", policy.KindSkill, policy.KindHook))
+		return
+	}
 	cmds := slices.Clone(in.Commands)
 	slices.Sort(cmds)
 	cmds = slices.Compact(cmds)
+	// The execution of a hook is authorized once and for a short time; a hook request never gets the defaults of a larger grant.
+	if use == policy.KindHook && (in.MaxUses > 1 || time.Duration(in.TTLSeconds)*time.Second > MaxHookAuthorizationTTL) {
+		writeErr(w, 400, "SKGATE-HOOK-AUTHORIZATION-INVALID", fmt.Sprintf("a hook execution authorization is single-use (max_uses 1) and valid for at most %d seconds", int(MaxHookAuthorizationTTL.Seconds())))
+		return
+	}
 	if in.MaxUses == 0 {
 		in.MaxUses = 1
 	}
@@ -98,6 +115,13 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 	case d.PolicyDigest != admission.PolicyDigest(s.evaluator.Policy):
 		writeErr(w, 409, "SKGATE-POLICY-CHANGED", "the policy changed since the admission decision: re-evaluate the artifact")
 		return
+	case d.Kind() != use:
+		// Kind confusion, both directions: the decision admits a package of one kind, the caller wants to execute it as the other.
+		writeErr(w, 403, "SKGATE-ARTIFACT-KIND-MISMATCH", fmt.Sprintf("the admission decision is about a %s package: it yields no execution authorization for a %s (request artifact_kind)", d.Kind(), use))
+		return
+	case !policy.ValidArtifactKind(d.Kind()) || !s.evaluator.Policy.AdmitsKind(d.Kind()):
+		writeErr(w, 403, "SKGATE-ARTIFACT-KIND-NOT-ADMITTED", fmt.Sprintf("the policy does not admit artifacts of kind %q", d.Kind()))
+		return
 	}
 	revoked, rerr := s.store.IsRevokedFor(d.Subject.Digest, d.Environment, d.Tenant)
 	quarantined, qerr := s.store.IsQuarantinedFor(d.Subject.Digest, d.Environment, d.Tenant)
@@ -126,8 +150,13 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 	for _, c := range cmds {
 		if pin, ok := s.evaluator.Policy.Runtime.Executables[c]; ok {
 			pins = append(pins, contract.ExecutablePin{Command: c, Path: pin.Path, SHA256: pin.SHA256})
-		} else if s.evaluator.Policy.Runtime.RequireExecutablePins {
+		} else if s.evaluator.Policy.Runtime.RequireExecutablePins || use == policy.KindHook {
 			writeErr(w, 403, "SKGATE-EXECUTABLE-NOT-PINNED", fmt.Sprintf("command %q has no executable pin in the policy (runtime.executables)", c))
+			return
+		}
+		// A hook runs only a binary that is pinned by content, whatever require_executable_pins says.
+		if pin := s.evaluator.Policy.Runtime.Executables[c]; use == policy.KindHook && pin.SHA256 == "" {
+			writeErr(w, 403, "SKGATE-EXECUTABLE-NOT-PINNED", fmt.Sprintf("command %q is pinned by path only: a hook needs an executable pin with a sha256 (runtime.executables)", c))
 			return
 		}
 	}
@@ -150,6 +179,7 @@ func (s *Server) issueAuthorization(w http.ResponseWriter, r *http.Request) {
 		Tenant:          d.Tenant,
 		ArtifactDigest:  boundDigest,
 		PackageDigest:   packageDigest,
+		ArtifactKind:    d.ArtifactKind,
 		Executables:     pins,
 		PolicyDigest:    d.PolicyDigest,
 		RunID:           in.RunID,

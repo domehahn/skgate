@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased: artifact kind `hook`
+
+* New artifact kind `hook` next to `skill` (skillspec `docs/artifact-kinds.md`, operator decision 2026-12-25). The kind is derived from the
+  signed evidence (`subject.artifact_type`: `hook-package` is a hook; `skill-package`, `compiled-skill` and an absent member are a skill; any
+  other value is denied with `SKGATE-ARTIFACT-KIND-UNKNOWN`).
+* New policy member `artifact_kinds`. Without it a policy admits skills only; a hook is denied (`SKGATE-ARTIFACT-KIND-NOT-ADMITTED`) until the
+  policy lists `hook`. No other rule depends on the kind: a hook passes exactly the checks a skill passes. The member is omitted when unset,
+  so the digest of an existing policy does not change.
+* Decisions (v1, v1.1) and execution authorizations carry the signed member `artifact_kind` with the value `hook`. It is **omitted for a
+  skill**: skill decisions and authorizations are unchanged. A strict verifier that predates the member refuses a hook decision.
+* `POST /api/v1/execution-authorizations` takes `artifact_kind` (`skill` by default). It must be the kind of the admitted artifact, in both
+  directions (`SKGATE-ARTIFACT-KIND-MISMATCH`). A hook authorization is single-use, valid for at most 300 seconds, and needs an executable pin
+  with a `sha256` for every command (`SKGATE-HOOK-AUTHORIZATION-INVALID`, `SKGATE-EXECUTABLE-NOT-PINNED`).
+* The optional request member `artifact_kind` of `POST /api/v1/evaluate` is a claim; a claim that differs from the signed evidence is denied.
+* Migration: none for skills. To admit hooks, add `"artifact_kinds": ["skill", "hook"]` to the policy (this changes the policy digest and
+  supersedes existing decisions, as every policy change does) and update the consumers of hook decisions (skrun, ADP) first.
+
 ## Unreleased: production baseline, no policy downgrade in production
 
 * **breaking.** `serve|evaluate --production` refuse a policy that is weaker than the production baseline (`ValidateProduction`). Each violation

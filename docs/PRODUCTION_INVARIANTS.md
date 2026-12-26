@@ -79,6 +79,9 @@ The following are denied at every production gate, whatever the policy says:
 * a Verified Evaluation whose `(spec_digest, suite_digest)` is not one of `evaluation.pinned_specs` (`SKGATE-EVALUATION-SPEC-NOT-PINNED`;
   a policy without an evaluation block pins nothing).
 
+None of these rules depends on the artifact kind. A hook package (`subject.artifact_type: hook-package`, admitted only when the policy lists
+`hook` in `artifact_kinds`) passes exactly the checks a skill passes; no rule is relaxed for it (docs/DECISION_CONTRACT.md, "Artifact kind").
+
 An SBOM that is present is always verified, in every mode (`SKGATE-EVIDENCE-SBOM-INVALID`): format, binding to the package digest and the
 signed `subject.tree_digest`, sorted unique file list with a sha256 each, and `bom_digest` recomputed as skil computes it (sha256 of the
 canonical JSON with `bom_digest` set to `""`). `require_sbom` makes its absence a denial (`SKGATE-EVIDENCE-SBOM-MISSING`).
