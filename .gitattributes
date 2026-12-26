@@ -1,0 +1,2 @@
+# Vendored vectors and fixtures are pinned by digest: check them out byte-identical on every host (no CRLF conversion on Windows).
+**/testdata/** -text
