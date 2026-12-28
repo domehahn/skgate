@@ -156,6 +156,52 @@ func TestRolesAreEnforced(t *testing.T) {
 	}
 }
 
+// The credential of a caller that only asks for decisions (role evaluator): it evaluates and reads the revocation state, and every route that
+// changes what is admitted or issues or consumes an execution right refuses it. A revocation it attempted leaves no record.
+func TestAnEvaluatorEvaluatesAndReadsButChangesNothing(t *testing.T) {
+	s, priv, _ := newServer(t, true)
+	const tok = "evaluator-token-0123456789"
+	s.authenticator.RegisterAPIToken(tok, auth.RoleEvaluator)
+	rr := do(s, "POST", "/api/v1/evaluate", tok, evalBody(priv, digestA))
+	var dec admission.Decision
+	_ = json.Unmarshal(rr.Body.Bytes(), &dec)
+	if rr.Code != 200 || dec.Decision != admission.Allow || dec.SignedDecision == nil {
+		t.Fatalf("evaluator evaluating: %d %s", rr.Code, rr.Body)
+	}
+	for _, path := range []string{"/api/v1/revocations", "/api/v1/promotions", "/api/v1/quarantines"} {
+		if rr := do(s, "GET", path, tok, nil); rr.Code != 200 {
+			t.Errorf("evaluator reading %s: %d", path, rr.Code)
+		}
+	}
+	body := map[string]any{"digest": digestA, "environment": "prod", "decision_id": dec.DecisionID}
+	for _, c := range []struct{ method, path string }{
+		{"POST", "/api/v1/revocations"}, {"POST", "/api/v1/promotions"}, {"POST", "/api/v1/quarantines"}, {"DELETE", "/api/v1/quarantines"},
+		{"POST", "/api/v1/execution-authorizations"}, {"POST", "/api/v1/execution-authorizations/x/consume"},
+		{"POST", "/api/v1/execution-authorizations/x/complete"}, {"POST", "/api/v1/evaluation-authorizations"}, {"POST", "/api/v1/offline-bundles"},
+		{"GET", "/api/v1/decisions"}, {"GET", "/api/v1/decisions/" + dec.DecisionID + "/status?nonce=0123456789abcdef"},
+	} {
+		var b any
+		if c.method != "GET" {
+			b = body
+		}
+		if rr := do(s, c.method, c.path, tok, b); rr.Code != http.StatusForbidden {
+			t.Errorf("evaluator %s %s: got %d, want 403", c.method, c.path, rr.Code)
+		}
+	}
+	revs, _ := s.store.GetRevocations("")
+	proms, _ := s.store.GetPromotions("")
+	quars, _ := s.store.GetQuarantines("")
+	if len(revs)+len(proms)+len(quars) != 0 {
+		t.Fatalf("a refused request left a record: %d revocations, %d promotions, %d quarantines", len(revs), len(proms), len(quars))
+	}
+	// the artifact is still admitted: nothing the evaluator sent changed the gate's state
+	rr = do(s, "POST", "/api/v1/evaluate", tok, evalBody(priv, digestA))
+	_ = json.Unmarshal(rr.Body.Bytes(), &dec)
+	if dec.Decision != admission.Allow {
+		t.Fatalf("after the refused attempts: %s %v", dec.Decision, dec.Reasons)
+	}
+}
+
 func TestSignedAllowDecisionAndStatusEndpoint(t *testing.T) {
 	s, priv, signer := newServer(t, true)
 	rr := do(s, "POST", "/api/v1/evaluate", "admin-token-0123456789", evalBody(priv, digestA))
