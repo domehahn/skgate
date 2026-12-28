@@ -892,16 +892,25 @@ func contextWithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), d)
 }
 
-// buildAuthenticator wires the admin token plus the narrower runtime tokens. SKGATE_API_TOKEN is the admin token. The runtime (skrun) and the
+// buildAuthenticator wires the admin token plus the narrower role tokens. SKGATE_API_TOKEN is the admin token. The runtime (skrun) and the
 // authorization issuer get their own tokens: a runner can only consume authorizations and read signed status answers; an authorizer can only
-// issue authorizations. All tokens must be long enough and distinct, otherwise the separation of roles would be fiction.
+// issue authorizations. The caller that only asks for admission decisions (a delivery platform's worker) gets SKGATE_EVALUATOR_TOKEN: it can
+// evaluate and read revocations, promotions and quarantines, and can neither revoke, quarantine nor promote. Without it that caller had to hold
+// the admin token, and the separation of promotion and revocation from evaluation existed for JWT callers only. SKGATE_PROMOTER_TOKEN,
+// SKGATE_SECURITY_REVIEWER_TOKEN and SKGATE_AUDITOR_TOKEN give the remaining roles a static credential of their own. SKGATE_VIEWER_TOKEN is
+// for a caller that only follows revocations (a platform's sweep that stops runs of a revoked skill): it reads revocations, the signed feed,
+// promotions and quarantines, and can neither evaluate nor read decisions. All tokens must be long enough and distinct, otherwise the
+// separation of roles would be fiction.
 func buildAuthenticator(adminToken, issuer, audience string, getenv func(string) string) (*auth.Authenticator, error) {
 	authenticator := auth.NewAuthenticator(adminToken, nil).WithIssuer(issuer).WithAudience(audience)
 	seen := map[string]string{adminToken: "SKGATE_API_TOKEN"}
 	for _, t := range []struct {
 		env  string
 		role auth.Role
-	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}, {"SKGATE_EVALUATION_ISSUER_TOKEN", auth.RoleEvaluationIssuer}} {
+	}{{"SKGATE_RUNNER_TOKEN", auth.RoleRunner}, {"SKGATE_AUTHORIZER_TOKEN", auth.RoleAuthorizer}, {"SKGATE_EVALUATION_ISSUER_TOKEN", auth.RoleEvaluationIssuer},
+		{"SKGATE_EVALUATOR_TOKEN", auth.RoleEvaluator}, {"SKGATE_PROMOTER_TOKEN", auth.RolePromoter},
+		{"SKGATE_SECURITY_REVIEWER_TOKEN", auth.RoleSecurityReviewer}, {"SKGATE_AUDITOR_TOKEN", auth.RoleAuditor},
+		{"SKGATE_VIEWER_TOKEN", auth.RoleViewer}} {
 		v := getenv(t.env)
 		if v == "" {
 			continue
