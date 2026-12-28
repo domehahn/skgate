@@ -109,7 +109,8 @@ mode. A non-production server listens on loopback only unless `--allow-non-loopb
   Roles: `SKGATE_RUNNER_TOKEN` (consume, status, complete) and `SKGATE_AUTHORIZER_TOKEN` (issue) are separate from `SKGATE_API_TOKEN` (admin).
   A caller that only asks for admission decisions gets `SKGATE_EVALUATOR_TOKEN` (evaluate; read revocations, the signed feed, promotions and
   quarantines): it can neither revoke, quarantine nor promote, so it does not need the admin token. `SKGATE_PROMOTER_TOKEN`,
-  `SKGATE_SECURITY_REVIEWER_TOKEN` and `SKGATE_AUDITOR_TOKEN` are the static credentials of the remaining roles. Every token is optional,
+  `SKGATE_SECURITY_REVIEWER_TOKEN` and `SKGATE_AUDITOR_TOKEN` are the static credentials of the remaining roles. `SKGATE_VIEWER_TOKEN` is for
+  a caller that only follows revocations (it reads revocations, the signed feed, promotions and quarantines). Every token is optional,
   at least 16 characters and distinct from every other one; skgate refuses to start otherwise.
   See [docs/DECISION_CONTRACT.md](docs/DECISION_CONTRACT.md), [docs/SECURITY_REVIEW_PR5.md](docs/SECURITY_REVIEW_PR5.md).
 

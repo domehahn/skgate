@@ -202,6 +202,43 @@ func TestAnEvaluatorEvaluatesAndReadsButChangesNothing(t *testing.T) {
 	}
 }
 
+// A caller that only follows revocations (a platform's sweep) holds the viewer role: it reads revocations, the signed feed, promotions and
+// quarantines, and nothing else. It cannot evaluate, read decisions or change any state.
+func TestAViewerReadsRevocationsAndNothingElse(t *testing.T) {
+	s, priv, _ := newServer(t, true)
+	const tok = "viewer-token-0123456789-abc"
+	s.authenticator.RegisterAPIToken(tok, auth.RoleViewer)
+	for _, path := range []string{"/api/v1/revocations", "/api/v1/revocations/feed?nonce=0123456789abcdef", "/api/v1/promotions", "/api/v1/quarantines"} {
+		if rr := do(s, "GET", path, tok, nil); rr.Code != 200 {
+			t.Errorf("viewer reading %s: %d %s", path, rr.Code, rr.Body)
+		}
+	}
+	if rr := do(s, "POST", "/api/v1/evaluate", tok, evalBody(priv, digestA)); rr.Code != http.StatusForbidden {
+		t.Errorf("viewer evaluating: got %d, want 403", rr.Code)
+	}
+	body := map[string]any{"digest": digestA, "environment": "prod"}
+	for _, c := range []struct{ method, path string }{
+		{"POST", "/api/v1/revocations"}, {"POST", "/api/v1/promotions"}, {"POST", "/api/v1/quarantines"}, {"DELETE", "/api/v1/quarantines"},
+		{"POST", "/api/v1/execution-authorizations"}, {"POST", "/api/v1/execution-authorizations/x/consume"},
+		{"POST", "/api/v1/execution-authorizations/x/complete"}, {"POST", "/api/v1/evaluation-authorizations"}, {"POST", "/api/v1/offline-bundles"},
+		{"GET", "/api/v1/decisions"}, {"GET", "/api/v1/decisions/x/status?nonce=0123456789abcdef"},
+	} {
+		var b any
+		if c.method != "GET" {
+			b = body
+		}
+		if rr := do(s, c.method, c.path, tok, b); rr.Code != http.StatusForbidden {
+			t.Errorf("viewer %s %s: got %d, want 403", c.method, c.path, rr.Code)
+		}
+	}
+	revs, _ := s.store.GetRevocations("")
+	proms, _ := s.store.GetPromotions("")
+	quars, _ := s.store.GetQuarantines("")
+	if len(revs)+len(proms)+len(quars) != 0 {
+		t.Fatalf("a refused request left a record: %d revocations, %d promotions, %d quarantines", len(revs), len(proms), len(quars))
+	}
+}
+
 func TestSignedAllowDecisionAndStatusEndpoint(t *testing.T) {
 	s, priv, signer := newServer(t, true)
 	rr := do(s, "POST", "/api/v1/evaluate", "admin-token-0123456789", evalBody(priv, digestA))

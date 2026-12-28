@@ -45,6 +45,7 @@ func TestEvaluatorPromoterReviewerAndAuditorHaveTheirOwnTokens(t *testing.T) {
 		"SKGATE_PROMOTER_TOKEN":          {"promoter-token-0123456789-abcde", auth.RolePromoter},
 		"SKGATE_SECURITY_REVIEWER_TOKEN": {"reviewer-token-0123456789-abcde", auth.RoleSecurityReviewer},
 		"SKGATE_AUDITOR_TOKEN":           {"auditor-token-0123456789-abcdef", auth.RoleAuditor},
+		"SKGATE_VIEWER_TOKEN":            {"viewer-token-0123456789-abcdefg", auth.RoleViewer},
 	}
 	all := map[string]string{}
 	for name, r := range roles {
@@ -66,6 +67,12 @@ func TestEvaluatorPromoterReviewerAndAuditorHaveTheirOwnTokens(t *testing.T) {
 	if auth.HasPermission(auth.RoleEvaluator, auth.RolePromoter) || auth.HasPermission(auth.RoleEvaluator, auth.RoleSecurityReviewer) ||
 		auth.HasPermission(auth.RolePromoter, auth.RoleEvaluator) || auth.HasPermission(auth.RoleAuditor, auth.RoleEvaluator) {
 		t.Error("evaluator, promoter and auditor must not hold each other's permission")
+	}
+	for _, r := range []auth.Role{auth.RoleEvaluator, auth.RolePromoter, auth.RoleAuditor, auth.RoleSecurityReviewer, auth.RoleRunner, auth.RoleAuthorizer,
+		auth.RoleEvaluationIssuer} {
+		if auth.HasPermission(auth.RoleViewer, r) {
+			t.Errorf("a viewer holds the %s permission", r)
+		}
 	}
 	// none configured: only the admin token exists, exactly as before
 	a, err = buildAuthenticator(admin, "", "", env(nil))
